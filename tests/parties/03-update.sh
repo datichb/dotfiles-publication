@@ -161,6 +161,9 @@ else
 fi
 cp "$T/cfg.avant-trust" "$cfg"; export DOTFILES_NO_FETCH=1; unset DOTFILES_DIFF_CMD
 
+# L'outil de publication reste dans l'atelier (ADR 0019) : le dépôt public n'a pas publication/, ce parcours n'y a
+# pas d'objet. Ce n'est pas un saut faute d'outil sur la machine : rien n'est annoncé.
+if [ -f "$REPO/publication/publier.sh" ]; then
 journey "Je publie une version dans le dépôt public : un instantané, sans les recherches ni l'outil (ADR 0019)"
 pub="$T/publication.git"; pubc="$T/publication"; at="$T/atelier-pub"; v="v$(date +%Y.%m.%d)"
 git init -q --bare -b main "$pub"; git clone -q "$pub" "$pubc" 2>/dev/null
@@ -192,5 +195,6 @@ git -C "$pubc" reset -q --hard; git -C "$pubc" clean -qfd
 printf "x\n" > "$pubc/modif"; out="$(publier)"
 check "un clone public avec des changements non commités : rien n'est publié" 'has "$out" "changements non commités"' '[ "$(git --git-dir="$pub" rev-list --count main)" = 2 ]'
 rm -f "$pubc/modif"
+fi
 
 }
