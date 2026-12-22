@@ -170,12 +170,13 @@ git init -q --bare -b main "$pub"; git clone -q "$pub" "$pubc" 2>/dev/null
 git clone -q "$REPO" "$at" 2>/dev/null; git -C "$at" update-ref refs/remotes/origin/main HEAD
 publier() { PUBLIER_SOURCE="$at" PUBLIER_AUTEUR="Mainteneur <1+m@users.noreply.github.com>" bash "$REPO/publication/publier.sh" "$@" "$pubc" 2>&1; }
 out="$(publier --essai)"
-check "--essai : commit et étiquette prêts dans le clone, rien d'envoyé" \
-  'has "$out" "$v prête"' '[ "$(git -C "$pubc" describe --tags)" = "$v" ]' '[ -z "$(git --git-dir="$pub" for-each-ref refs/tags)" ]'
+check "--essai : commit prêt dans le clone, rien d'envoyé" \
+  'has "$out" "$v prête"' '[ "$(git -C "$pubc" show HEAD:VERSION)" = "$v" ]' '! git --git-dir="$pub" rev-parse -q --verify main >/dev/null'
 rm -rf "$pubc"; git clone -q "$pub" "$pubc" 2>/dev/null   # l'essai n'a rien envoyé : on repart d'un clone neuf
 out="$(publier)"; t="$(git --git-dir="$pub" ls-tree -r --name-only main)"
-check "publiée : un commit et son étiquette, sans docs/recherche/ ni publication/, numéro dans VERSION, adresse noreply" \
-  'has "$out" "dotfiles $v publiée"' '[ "$(git --git-dir="$pub" rev-list --count main)" = 1 ] && [ "$(git --git-dir="$pub" describe --tags main)" = "$v" ]' \
+check "publiée : un commit, sans docs/recherche/ ni publication/, numéro dans VERSION ; pas d'étiquette, la release attend la CI" \
+  'has "$out" "dotfiles $v publiée"' '[ "$(git --git-dir="$pub" rev-list --count main)" = 1 ] && [ -z "$(git --git-dir="$pub" for-each-ref refs/tags)" ]' \
+  'printf "%s\n" "$t" | grep -qx .github/workflows/version.yml' \
   '! printf "%s\n" "$t" | grep -qE "^(docs/recherche|publication)/"' 'printf "%s\n" "$t" | grep -qx ".github/workflows/ci.yml" && printf "%s\n" "$t" | grep -qx LICENSE && printf "%s\n" "$t" | grep -qx _config.yml' \
   '[ "$(git --git-dir="$pub" show main:VERSION)" = "$v" ]' '[ "$(git --git-dir="$pub" log -1 --format="%ae %ce" main)" = "1+m@users.noreply.github.com 1+m@users.noreply.github.com" ]'
 check "les liens vers les recherches deviennent du texte ; la ligne du README qui n'existait que pour elles disparaît" \
@@ -192,8 +193,14 @@ printf '# essai\nzorglub\n' > "$T/interdits"; out="$(PUBLIER_INTERDITS="$T/inter
 check "un motif interdit dans l'instantané (rien de personnel ni d'interne) : rien n'est publié, et le fichier fautif est nommé" \
   'has "$out" "Motif interdit"' 'has "$out" "README.md"' '[ "$(git --git-dir="$pub" rev-list --count main)" = 2 ]'
 git -C "$pubc" reset -q --hard; git -C "$pubc" clean -qfd
+echo "- Encore." >> "$at/NOUVEAUTES.md"; git -C "$at" -c user.name=t -c user.email=t@t.example commit -qam e; git -C "$at" update-ref refs/remotes/origin/main HEAD
+git -C "$pubc" config user.name "Moi"; git -C "$pubc" config user.email "moi@compte.example"
+out="$(PUBLIER_SOURCE="$at" bash "$REPO/publication/publier.sh" "$pubc" 2>&1)"
+check "sans PUBLIER_AUTEUR : identité git du clone public ; numéro .3, même sans étiquette (les versions de l'historique comptent, régression)" \
+  'has "$out" "publiée"' '[ "$(git --git-dir="$pub" log -1 --format="%an <%ae> | %cn <%ce>" main)" = "Moi <moi@compte.example> | Moi <moi@compte.example>" ]' \
+  '[ "$(git --git-dir="$pub" show main:VERSION)" = "$v.3" ]'
 printf "x\n" > "$pubc/modif"; out="$(publier)"
-check "un clone public avec des changements non commités : rien n'est publié" 'has "$out" "changements non commités"' '[ "$(git --git-dir="$pub" rev-list --count main)" = 2 ]'
+check "un clone public avec des changements non commités : rien n'est publié" 'has "$out" "changements non commités"' '[ "$(git --git-dir="$pub" rev-list --count main)" = 3 ]'
 rm -f "$pubc/modif"
 fi
 

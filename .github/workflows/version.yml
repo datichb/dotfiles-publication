@@ -1,0 +1,42 @@
+# Release automatique (ADR 0019) : quand la CI est verte sur un nouveau commit de main, l'étiquette et la release
+# de la version écrite dans VERSION sont créées. Publier = envoyer l'instantané sur main (publication/publier.sh) :
+# plus de clic. Sans VERSION (l'atelier), rien ne se passe.
+name: Version
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # créer l'étiquette et la release, rien d'autre
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Étiquette et release de VERSION, si elles n'existent pas
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          [ -f VERSION ] || { echo "Pas de fichier VERSION : rien à publier"; exit 0; }
+          v="$(tr -d '[:space:]' < VERSION)"
+          case "$v" in
+            v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]|v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*) ;;
+            *) echo "VERSION invalide : $v"; exit 1 ;;
+          esac
+          if gh api "repos/$REPO/git/ref/tags/$v" >/dev/null 2>&1; then echo "$v existe déjà : rien à faire"; exit 0; fi
+          # Notes : la première rubrique datée de NOUVEAUTES.md, puis les liens utiles
+          awk '/^## /{n++} n==1' NOUVEAUTES.md | sed '1s/^## /Nouveautés du /' > notes.md
+          printf '\nToutes les nouveautés : [NOUVEAUTES.md](https://github.com/%s/blob/%s/NOUVEAUTES.md). Installation : voir « Démarrer » dans le [README](https://github.com/%s#readme). Licence MIT.\n' "$REPO" "$v" "$REPO" >> notes.md
+          gh release create "$v" --repo "$REPO" --target "$SHA" --title "dotfiles $v" --notes-file notes.md
