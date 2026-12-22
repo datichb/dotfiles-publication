@@ -1,0 +1,5 @@
+#!/bin/bash
+# gh — enveloppe de dotfiles : passe à gh le jeton du compte du dossier courant (celui de son
+# compte agent si la commande vient d'un agent IA), puis lance le vrai gh. Voir forge_shim (common.sh).
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+forge_shim gh "$@"

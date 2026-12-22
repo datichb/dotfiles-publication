@@ -1,0 +1,74 @@
+#!/bin/bash
+# Faux curl : la clé doit arriver par stdin (-H @-). Jetons valides connus des tests.
+hdr="" url="" wcode="" data="" dump=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -H) [ "$2" = @- ] && hdr="$(cat)"; shift 2 ;;
+    -w) wcode="$2"; shift 2 ;;
+    -X) method="$2"; shift 2 ;;
+    -D) dump="$2"; shift 2 ;;
+    -d|--data) data="${2#@}"; shift 2 ;;
+    -o|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+# Serveur local arrêté (ADR 0018) : le port 9 ne répond jamais
+case "$url" in http://127.0.0.1:9/*) exit 7 ;; http://127.0.0.1:1234/v1/models) exit 0 ;; esac   # serveur local sans clé
+tok="${hdr#*: }"; tok="${tok#Bearer }"
+[ -z "${method:-}" ] || echo "$method $url ${tok:0:6}" >> "$HOME/.mock-curl.log"
+case "$tok" in sk-test-key|ghp_PERSO|glpat-AAA|ghp_PKG*|ghp_EXP*|glpat-EXP*|glpat-ROT*) valid=1 ;; *) valid=0 ;; esac
+# Rotation GitLab (#209) : droit api (glpat-EXP…, glpat-ROT…) requis, sinon 403 ; nouveau jeton à l'échéance demandée
+case "$url" in */api/v4/personal_access_tokens/self/rotate)
+  case "$tok" in glpat-EXP*|glpat-ROT*) printf '{"token":"glpat-ROTNOUVEAU","expires_at":"%s","scopes":["api"]}' "${data#expires_at=}"; c=200 ;;
+    *) if [ "$valid" = 1 ]; then printf '{"message":"403 Forbidden"}'; c=403; else printf '{"message":"401 Unauthorized"}'; c=401; fi ;; esac
+  [ -z "$wcode" ] || printf '\n%s' "$c"; exit 0 ;;
+esac
+# Pull requests d'un commit (#189) : celles de $HOME/.mock-prs sont fusionnées dans main ;
+# $HOME/.mock-github-down : l'API ne répond pas (curl -f échoue)
+case "$url" in https://api.github.com/repos/*/commits/*/pulls)
+  [ ! -e "$HOME/.mock-github-down" ] || exit 22
+  sha="${url%/pulls}"; sha="${sha##*/}"
+  if grep -qx "$sha" "$HOME/.mock-prs" 2>/dev/null; then printf '[{"number":7,"merged_at":"2026-12-20T10:00:00Z","base":{"ref":"main"}}]'
+  else printf '[]'; fi
+  exit 0 ;;
+esac
+# -D - : en-têtes ; un jeton classic annonce ses droits (ghp_PKG… : read:packages)
+if [ "$dump" = - ]; then
+  # Hors de « $(…) » : le bash 3.2 de macOS ne sait pas lire un case à l'intérieur
+  case "$tok" in ghp_PKG*) scopes="read:packages" ;; ghp_EXP*) scopes="repo, delete_repo" ;; *) scopes="repo" ;; esac
+  if [ "$valid" = 1 ]; then
+    # ghp_EXP… : l'hébergeur donne l'expiration du jeton (comme GitHub, en-tête de chaque réponse)
+    case "$tok" in ghp_EXP*) printf 'HTTP/2 200\r\ngithub-authentication-token-expiration: 2027-04-30 12:00:00 UTC\r\nx-oauth-scopes: %s\r\n\r\n' "$scopes" ;;
+      *) printf 'HTTP/2 200
+x-oauth-scopes: %s
+
+' "$scopes" ;; esac
+  else printf 'HTTP/2 401
+
+'; fi
+  exit 0
+fi
+if [ -n "$wcode" ]; then
+  # $HOME/.mock-http-code : le serveur répond ce code quel que soit le jeton (panne, redirection vers une connexion)
+  if [ -s "$HOME/.mock-http-code" ]; then cat "$HOME/.mock-http-code"; exit 0; fi
+  [ "$valid" = 1 ] && echo 200 || echo 401
+  exit 0
+fi
+[ "$valid" = 1 ] || exit 22
+case "$url" in
+  */api/v4/personal_access_tokens/self)
+    case "$tok" in glpat-EXP*) echo '{"name":"t","expires_at":"2027-05-31","scopes":["api","read_repository"]}' ;;
+      *) echo '{"name":"t","scopes":["read_repository","write_repository"]}' ;; esac ;;
+  */v1/models) echo '{"data":[{"id":"claude-sonnet"},{"id":"claude-haiku"},{"id":"gpt-x"}]}' ;;
+  */v1/chat/completions)
+    # Cache simulé : une requête marquée cache_control déjà vue est lue en cache.
+    # MOCK_NO_CACHE=1 : passerelle qui ignore le cache.
+    sum="$(cksum < "$data" | cut -d' ' -f1)" seen="$HOME/.mock-curl-cache"
+    write=0 read=0
+    if [ -z "${MOCK_NO_CACHE:-}" ] && grep -q cache_control "$data"; then
+      if grep -qx "$sum" "$seen" 2>/dev/null; then read=8000; else write=8000; echo "$sum" >> "$seen"; fi
+    fi
+    printf '{"usage":{"prompt_tokens":8010,"cache_creation_input_tokens":%s,"prompt_tokens_details":{"cached_tokens":%s}}}\n' "$write" "$read" ;;
+  *) exit 22 ;;
+esac

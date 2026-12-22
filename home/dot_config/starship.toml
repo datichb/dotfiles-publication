@@ -1,0 +1,127 @@
+# Invite — géré par chezmoi. Symboles lisibles avec n'importe quelle police (#235).
+# Variante pour une police Nerd : starship-nerd.toml, choisie par DOTFILES_NERD_FONT=1
+# dans ~/.zshrc.local (voir docs/outils.md). Les réglages communs sont identiques
+# dans les deux fichiers, seuls les symboles changent (un test le vérifie).
+add_newline = false
+
+# Casquette du dossier (#215), en tête : une variable par couleur de la palette (functions.zsh en pose une)
+format = "${env_var.DOTFILES_CASQ_BLEU}${env_var.DOTFILES_CASQ_VIOLET}${env_var.DOTFILES_CASQ_CYAN_VIF}${env_var.DOTFILES_CASQ_LAITON}${env_var.DOTFILES_CASQ_BLEU_VIF}${env_var.DOTFILES_CASQ_VIOLET_VIF}${env_var.DOTFILES_CASQ_CYAN}${env_var.DOTFILES_CASQ_GRIS}$all"
+# Marge pour git sur les gros dépôts ou au premier lancement (défaut starship : 500 ms)
+command_timeout = 1000
+
+[directory]
+truncation_length = 4
+truncate_to_repo = false
+# Le dossier commence au compte : github-perso/projet/src (le compte actif se lit en tête)
+substitutions = { "~/workspace/" = "" }
+
+# Langages : le symbole seul, sans version. Lire la version lance le programme (node --version…), et à
+# travers les shims de mise cela dépasse souvent le délai de starship : avertissement « timed out » et invite
+# plus lente. La version reste dans « dotfiles ici ».
+# Code de sortie d'une commande en échec (starship le cache par défaut)
+[status]
+disabled = false
+format = "[$symbol$status]($style) "
+symbol = "✗ "
+
+[env_var.DOTFILES_CASQ_BLEU]
+variable = "DOTFILES_CASQ_BLEU"
+format = "[$env_value]($style) "
+style = "bold blue"
+
+[env_var.DOTFILES_CASQ_VIOLET]
+variable = "DOTFILES_CASQ_VIOLET"
+format = "[$env_value]($style) "
+style = "bold purple"
+
+[env_var.DOTFILES_CASQ_CYAN_VIF]
+variable = "DOTFILES_CASQ_CYAN_VIF"
+format = "[$env_value]($style) "
+style = "bold bright-cyan"
+
+[env_var.DOTFILES_CASQ_LAITON]
+variable = "DOTFILES_CASQ_LAITON"
+format = "[$env_value]($style) "
+style = "bold yellow"
+
+[env_var.DOTFILES_CASQ_BLEU_VIF]
+variable = "DOTFILES_CASQ_BLEU_VIF"
+format = "[$env_value]($style) "
+style = "bold bright-blue"
+
+[env_var.DOTFILES_CASQ_VIOLET_VIF]
+variable = "DOTFILES_CASQ_VIOLET_VIF"
+format = "[$env_value]($style) "
+style = "bold bright-purple"
+
+[env_var.DOTFILES_CASQ_CYAN]
+variable = "DOTFILES_CASQ_CYAN"
+format = "[$env_value]($style) "
+style = "bold cyan"
+
+[env_var.DOTFILES_CASQ_GRIS]
+variable = "DOTFILES_CASQ_GRIS"
+format = "[$env_value]($style) "
+style = "bold white"
+
+[aws]
+disabled = true
+
+[gcloud]
+disabled = true
+
+# ── Symboles ────────────────────────────────────────────────────────────────
+# Préréglage « no-nerd-font » de starship (licence ISC), plus les branches :
+# leur symbole par défaut est un glyphe Powerline, une case vide sans police Nerd.
+[git_branch]
+symbol = "⎇ "
+
+[hg_branch]
+symbol = "⎇ "
+
+[fossil_branch]
+symbol = "⎇ "
+
+[azure]
+symbol = "☁️ "
+
+[battery]
+full_symbol = "• "
+charging_symbol = "⇡ "
+discharging_symbol = "⇣ "
+unknown_symbol = "❓ "
+empty_symbol = "❗ "
+paused_symbol = "⏸ "
+
+[erlang]
+symbol = "ⓔ "
+
+[nodejs]
+# Couleur fixe : $style compare la version aux « engines » du package.json, donc lance node --version
+# (≈ 200 ms à travers le shim de mise) à chaque invite
+format = '[$symbol](bold green)'
+symbol = "⬢ "
+
+[pulumi]
+symbol = "🧊 "
+
+[python]
+format = '[${symbol}(\($virtualenv\) )]($style)'
+
+[rust]
+format = '[$symbol]($style)'
+
+[golang]
+format = '[$symbol]($style)'
+
+[java]
+format = '[$symbol]($style)'
+
+[ruby]
+format = '[$symbol]($style)'
+
+[bun]
+format = '[$symbol]($style)'
+
+[deno]
+format = '[$symbol]($style)'

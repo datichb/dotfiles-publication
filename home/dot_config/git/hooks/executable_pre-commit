@@ -1,0 +1,12 @@
+#!/bin/sh
+# Bloque tout commit contenant un secret, puis exécute le hook pre-commit du dépôt.
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks git --pre-commit --staged --redact --no-banner; then
+    echo "✗ gitleaks a détecté un secret : commit bloqué." >&2
+    echo "  Faux positif ? Ajoute « gitleaks:allow » en commentaire sur la ligne, ou utilise git commit --no-verify." >&2
+    exit 1
+  fi
+else
+  echo "⚠ gitleaks absent : recherche de secrets ignorée (brew install gitleaks)" >&2
+fi
+exec "$(dirname "$0")/_chain" pre-commit "$@"

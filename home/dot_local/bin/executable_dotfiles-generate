@@ -1,0 +1,595 @@
+#!/bin/bash
+# dotfiles-generate — génère la config par compte et par outil à partir de
+# l'état exporté par chezmoi (~/.config/dotfiles/state.json).
+# Lancé automatiquement par `chezmoi apply` quand la config change ; peut être
+# relancé à la main avec `dotfiles regen`. Idempotent.
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+
+state="${1:-$DOTFILES_CONFIG_DIR/state.json}"
+[ -f "$state" ] || die "État introuvable : $state (lance « chezmoi apply »)"
+command -v jq >/dev/null 2>&1 || die "jq est requis (brew install jq)"
+jq -e . "$state" >/dev/null 2>&1 || die "État illisible : $state"
+
+root="$(expand_tilde "$(jq -r '.workspace_root // "~/workspace"' "$state")")"
+git_cfg="$HOME/.config/git"
+zsh_gen="$HOME/.config/zsh/generated"
+mkdir -p "$root" "$git_cfg/accounts" "$zsh_gen" "$DOTFILES_CONFIG_DIR"
+
+US="$(printf '\037')"   # séparateur non blanc : les champs vides ne sont pas fusionnés
+header="# Généré par dotfiles-generate — ne pas modifier : éditer ~/.config/chezmoi/chezmoi.toml"
+tsv_tmp="$(mktemp "$DOTFILES_CONFIG_DIR/.accounts.XXXXXX")"
+inc_tmp="$(mktemp "$git_cfg/.accounts.XXXXXX")"
+printf '%s\n' "$header" > "$inc_tmp"
+rm -f "$git_cfg/accounts/"*.gitconfig
+signers_tmp="$(mktemp "$git_cfg/.allowed_signers.XXXXXX")"
+
+# ── Comptes ──────────────────────────────────────────────────────────────────
+jq -r '(.accounts // [])[] | [.name // "", .type // "", .host // "", .login // "", .email // "", .fullname // "", .region // "", .url // "", .link // "", .env // "", .tools // "", .sign // "", .models // "", .model // "", (.context // "" | tostring)] | join("\u001f")' "$state" |
+while IFS="$US" read -r name type host login email fullname region url link env tools sign a_models a_model a_context; do
+  if ! valid_name "$name"; then warn "Compte ignoré : nom invalide « $name »"; continue; fi
+  case "$type" in
+    github)  [ -n "$host" ] || host="github.com" ;;
+    gitlab)  [ -n "$host" ] || { warn "Compte $name ignoré : hôte GitLab manquant"; continue; } ;;
+    bedrock) printf '%s\t%s\t%s\t%s\t%s\n' "$name" bedrock "${region:-}" "" "" >> "$tsv_tmp"; continue ;;
+    service)
+      # Dans accounts.tsv : colonne 3 = variable, colonne 4 = commandes (séparées par des virgules)
+      host="$env"; login="$(printf '%s' "$tools" | tr -d ' ')"
+      valid_envvar "$host" || { warn "Compte $name ignoré : variable invalide « $host »"; continue; }
+      valid_cmds "$login" || { warn "Compte $name ignoré : commandes invalides ou réservées « $login »"; continue; }
+      gdir=""
+      if [ -n "$link" ]; then
+        if valid_name "$link" && jq -e --arg l "$link" '(.accounts // []) | any(.name == $l and (.type == "github" or .type == "gitlab"))' "$state" >/dev/null; then
+          mkdir -p "$root/$link"; gdir="$(cd "$root/$link" && pwd -P)"
+        else warn "Compte $name : « $link » n'est pas un compte git, ignoré"; continue; fi
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\n' "$name" service "$host" "$login" "$gdir" >> "$tsv_tmp"; continue ;;
+    ghcr)
+      [ -n "$host" ] || host="ghcr.io"
+      valid_host "$host" || { warn "Compte $name ignoré : registre invalide « $host »"; continue; }
+      valid_text "$login" || { warn "Compte $name ignoré : login invalide"; continue; }
+      gdir=""
+      if [ -n "$link" ]; then
+        if valid_name "$link" && jq -e --arg l "$link" '(.accounts // []) | any(.name == $l and (.type == "github" or .type == "gitlab"))' "$state" >/dev/null; then
+          mkdir -p "$root/$link"; gdir="$(cd "$root/$link" && pwd -P)"
+        else warn "Compte $name : « $link » n'est pas un compte git, jeton valable partout"; fi
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\n' "$name" ghcr "$host" "$login" "$gdir" >> "$tsv_tmp"; continue ;;
+    litellm)
+      url="$(normalize_url "$url")"
+      valid_url "$url" || { warn "Compte $name ignoré : adresse LiteLLM refusée « $url » ($(url_problem "$url")) → dotfiles set account $name url https://…"; continue; }
+      a_models="$(normalize_models "$a_models")"
+      [ -z "$a_models" ] || valid_models "$a_models" || { warn "Compte $name : liste de modèles invalide, ignorée"; a_models=""; }
+      valid_model "$a_model" || { warn "Compte $name : modèle par défaut invalide, ignoré"; a_model=""; }
+      case "$a_context" in *[!0-9]*) warn "Compte $name : context invalide (un nombre de tokens), ignoré"; a_context="" ;; esac
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" litellm "$url" "$a_models" "$a_model" "$a_context" >> "$tsv_tmp"; continue ;;
+    *) warn "Compte $name ignoré : type inconnu « $type »"; continue ;;
+  esac
+  valid_host "$host" || { warn "Compte $name ignoré : hôte invalide « $host » (sans https:// ni /)"; continue; }
+  for v in "$host" "$login" "$email" "$fullname"; do
+    valid_text "$v" || { warn "Compte $name ignoré : valeur invalide (guillemet ou antislash)"; continue 2; }
+  done
+
+  dir="$root/$name"
+  mkdir -p "$dir"
+  phys="$(cd "$dir" && pwd -P)"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$type" "$host" "$login" "$phys" >> "$tsv_tmp"
+
+  acc_file="$git_cfg/accounts/$name.gitconfig"
+  {
+    printf '%s\n[user]\n' "$header"
+    [ -n "$fullname" ] && printf '\tname = "%s"\n' "$fullname"
+    [ -n "$email" ]    && printf '\temail = "%s"\n' "$email"
+    # Commits et tags signés (clé SSH du compte, phrase de passe dans le trousseau)
+    if [ "$sign" = on ]; then
+      key="$HOME/.ssh/dotfiles-sign-$name"
+      if [ -f "$key" ] && [ -f "$key.pub" ]; then
+        printf '\tsigningkey = "%s"\n[gpg]\n\tformat = ssh\n[gpg "ssh"]\n\tprogram = "%s"\n\tallowedSignersFile = "%s"\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n' \
+          "$key" "$HOME/.local/bin/dotfiles-ssh-sign" "$git_cfg/allowed_signers"
+        [ -n "$email" ] && printf '%s namespaces="git" %s\n' "$email" "$(cut -d' ' -f1,2 "$key.pub")" >> "$signers_tmp"
+      else
+        warn "Compte $name : clé de signature absente sur ce Mac, commits non signés (dotfiles sign on $name)"
+      fi
+    fi
+  } > "$acc_file"
+  [ -z "$email" ] && warn "Compte $name : pas d'email, git refusera de commiter (user.useConfigOnly)"
+
+  printf '\n[includeIf "gitdir:%s/"]\n\tpath = %s\n' "$phys" "$acc_file" >> "$inc_tmp"
+  if [ "$phys" != "$dir" ]; then
+    printf '[includeIf "gitdir:%s/"]\n\tpath = %s\n' "$dir" "$acc_file" >> "$inc_tmp"
+  fi
+done
+
+mv "$tsv_tmp" "$DOTFILES_ACCOUNTS_TSV"
+mv "$signers_tmp" "$git_cfg/allowed_signers"   # clés publiques, pour git log --show-signature
+
+# Casquette dans l'invite (#215) : table dossier → casquette pour zsh (common.sh)
+invite_casquettes_write
+
+
+# ── Services : une fonction zsh par commande qui reçoit un jeton ────────────
+# La variable n'existe que pendant la commande (local -x), jamais dans le shell.
+svc="$zsh_gen/services.zsh"
+{
+  printf '%s\n' "$header"
+  awk -F'\t' '$2 == "service" { n = split($4, c, ","); for (i = 1; i <= n; i++) print c[i] }' "$DOTFILES_ACCOUNTS_TSV" | sort -u |
+  while IFS= read -r cmd; do
+    cat <<FN
+
+$cmd() {
+  local _v _n _t _l
+  _l="\$(dotfiles-service-env $cmd 2>/dev/null)"
+  while IFS=\$'\\t' read -r _v _n; do
+    [ -n "\$_v" ] || continue
+    if _t="\$(secret get "\$_n")"; then local -x "\$_v=\$_t"
+    else printf '⚠ %s : jeton « %s » illisible (secret unlock)\\n' "\$_v" "\$_n" >&2; fi
+  done <<< "\$_l"
+  command $cmd "\$@"
+}
+FN
+  done
+} > "$svc"
+
+# ── Docker : registres servis par docker-credential-dotfiles ────────────────
+# credHelpers["ghcr.io"] = "dotfiles" ; les autres réglages de ~/.docker/config.json
+# (credsStore de Docker Desktop, autres registres…) sont conservés. Les hôtes posés
+# par dotfiles sont notés pour être retirés quand le compte disparaît.
+dk="$HOME/.docker/config.json"; dk_mine="$DOTFILES_CONFIG_DIR/docker-hosts"
+want="$(awk -F'\t' '$2 == "ghcr" { print $3 }' "$DOTFILES_ACCOUNTS_TSV" | sort -u)"
+had="$(cat "$dk_mine" 2>/dev/null)"
+if [ -n "$want$had" ]; then
+  mkdir -p "$HOME/.docker"
+  [ -s "$dk" ] && jq -e . "$dk" >/dev/null 2>&1 || { [ -s "$dk" ] && cp "$dk" "$dk.invalide"; echo '{}' > "$dk"; }
+  [ -f "$dk.dotfiles-bak" ] || cp "$dk" "$dk.dotfiles-bak"
+  dk_tmp="$(mktemp "$HOME/.docker/.config.XXXXXX")"
+  jq --arg want "$want" --arg had "$had" '
+    ($want | split("\n") | map(select(length > 0))) as $w
+    | ($had | split("\n") | map(select(length > 0))) as $h
+    | .credHelpers = ((.credHelpers // {}) | with_entries(select(.key as $k | ($h | index($k)) == null or ($w | index($k)) != null)))
+    | reduce $w[] as $k (.; .credHelpers[$k] = "dotfiles")
+    | if .credHelpers == {} then del(.credHelpers) else . end' "$dk" > "$dk_tmp" && mv "$dk_tmp" "$dk"
+  printf '%s' "$want" > "$dk_mine"
+fi
+# La sauvegarde d'avant dotfiles peut garder d'anciens identifiants Docker en clair
+if [ -f "$dk.dotfiles-bak" ] && jq -e '[(.auths // {})[] | select(type == "object" and ((.auth // .identitytoken // .password // "") != ""))] | length > 0' "$dk.dotfiles-bak" >/dev/null 2>&1; then
+  warn "$dk.dotfiles-bak contient d'anciens identifiants Docker en clair (auths) : supprime-la si tu n'en as plus besoin (rm $dk.dotfiles-bak), et révoque ces jetons"
+fi
+mv "$inc_tmp" "$git_cfg/accounts.gitconfig"
+
+# ── Outils IA ────────────────────────────────────────────────────────────────
+profiles="$DOTFILES_CONFIG_DIR/profiles"
+
+# json_merge CIBLE PROFIL [JSON_EN_PLUS] — fusion profonde ; les listes
+# permissions.deny sont réunies (jamais écrasées). Sauvegarde unique en .dotfiles-bak.
+# Ce qui a été posé est noté dans CIBLE.dotfiles-applied : au passage suivant, une
+# valeur qui n'est plus voulue (profil changé, option retirée) est retirée, sauf
+# si elle a été modifiée à la main entre-temps.
+json_merge() {
+  local target="$1" profile="$2" extra="${3:-}" base tmp new applied="$1.dotfiles-applied"
+  [ -n "$extra" ] || extra='{}'
+  [ -f "$profile" ] || { warn "Profil introuvable : $profile"; return 1; }
+  mkdir -p "$(dirname "$target")"
+  base="$(mktemp)"
+  if [ -f "$target" ]; then
+    if ! jq -e . "$target" >/dev/null 2>&1; then
+      warn "$target n'est pas du JSON valide : laissé tel quel"; rm -f "$base"; return 1
+    fi
+    [ -f "$target.dotfiles-bak" ] || cp "$target" "$target.dotfiles-bak"
+    cp "$target" "$base"
+  else
+    echo '{}' > "$base"
+  fi
+  new="$(jq --argjson extra "$extra" '. * $extra' "$profile")" || { rm -f "$base"; return 1; }
+  tmp="$(mktemp)"
+  if [ -f "$applied" ] && jq -e . "$applied" >/dev/null 2>&1; then
+    # Feuilles (valeurs non-objet, hors listes) posées la dernière fois et plus voulues
+    jq -s '
+      def leaves: [paths(type != "object") | select(all(.[]; type == "string"))];
+      def drop($p): delpaths([$p])
+        | if ($p | length) > 1 and getpath($p[:-1]) == {} then drop($p[:-1]) else . end;
+      .[0] as $cur | .[1] as $old
+      | reduce (($old | leaves) - (.[2] | leaves))[] as $p ($cur;
+          if getpath($p) == ($old | getpath($p)) then drop($p) else . end)
+    ' "$base" "$applied" <(printf '%s' "$new") > "$tmp" && mv "$tmp" "$base"
+  fi
+  # Deux formes de règles : Claude Code (permissions.deny, liste réunie) et
+  # opencode (permissions et experimental.policies = listes ordonnées, la dernière
+  # règle qui correspond gagne). Pour opencode, les règles de dotfiles sont
+  # replacées en fin de liste (elles l'emportent) ; celles ajoutées à la main
+  # sont gardées devant.
+  local old='{}'
+  [ -f "$applied" ] && jq -e . "$applied" >/dev/null 2>&1 && old="$(cat "$applied")"
+  jq -s '
+    def deny(o): (o.permissions // {} | if type == "object" then (.deny // []) else [] end);
+    def rules(o): (o.permissions // [] | if type == "array" then . else [] end);
+    def pols(o): (o.experimental.policies? // [] | if type == "array" then . else [] end);
+    .[0] as $cur | .[1] as $new | .[2] as $old
+    | (deny($cur) + deny($new) | unique) as $d
+    | ($cur * $new)
+    | if ($new.permissions | type) == "array" then
+        .permissions = ((rules($cur) - rules($new) - rules($old)) + rules($new))
+      elif ($d | length) > 0 then .permissions.deny = $d else . end
+    | if ($new.experimental.policies? | type) == "array" then
+        .experimental.policies = ((pols($cur) - pols($new) - pols($old)) + pols($new))
+      else . end
+  ' "$base" <(printf '%s' "$new") <(printf '%s' "$old") > "$tmp" && mv "$tmp" "$target" \
+    && printf '%s\n' "$new" > "$applied"
+  rm -f "$base" "$tmp"
+}
+
+guards="$DOTFILES_CONFIG_DIR/garde-fous/opencode.json"
+guard_tmp="$(mktemp)"; trap 'rm -f "$guard_tmp"' EXIT
+tools_tmp="$(mktemp "$zsh_gen/.tools.XXXXXX")"
+printf '%s\n# Les clés ne sont jamais exportées : elles ne vivent que le temps de lancer l’outil.\n' "$header" > "$tools_tmp"
+
+jq -r '(.tools // {}) | to_entries[] | [.key, .value.profile // "standard", .value.account // "", .value.model // "", .value.region // "", .value.models // "", .value.small_model // "", (.value.input_limit // "" | tostring), .value.cache // ""] | join("\u001f")' "$state" |
+while IFS="$US" read -r tool profile account model region models small_model input_limit cache; do
+  acc_line="$(awk -F'\t' -v n="$account" '$1 == n && ($2 == "bedrock" || $2 == "litellm")' "$DOTFILES_ACCOUNTS_TSV")"
+  if [ -z "$acc_line" ]; then warn "Outil $tool ignoré : compte « $account » introuvable (Bedrock ou LiteLLM) → dotfiles account list, puis dotfiles tool add $tool pour choisir un compte existant"; continue; fi
+  backend="$(printf '%s' "$acc_line" | cut -f2)"
+  # LiteLLM : modèles et modèle par défaut viennent du compte ; la valeur de l'outil
+  # ne sert que tant qu'elle n'a pas été reportée sur le compte (dotfiles apply).
+  if [ "$backend" = litellm ]; then
+    a_m="$(printf '%s' "$acc_line" | cut -f4)"; [ -z "$a_m" ] || models="$a_m"
+    a_m="$(printf '%s' "$acc_line" | cut -f5)"; [ -z "$a_m" ] || model="$a_m"
+  fi
+  valid_model "$model" || { warn "Outil $tool ignoré : modèle invalide « $model »"; continue; }
+  models="$(normalize_models "$models")"
+  [ -z "$models" ] || valid_models "$models" || { warn "Outil $tool ignoré : liste de modèles invalide"; continue; }
+  # Options d'économie (opencode) : invalides → ignorées, l'outil reste configuré
+  valid_model "$small_model" || { warn "$tool : small_model invalide ignoré"; small_model=""; }
+  case "$input_limit" in ''|*[!0-9]*) [ -z "$input_limit" ] || warn "$tool : input_limit invalide ignoré"; input_limit="" ;; esac
+  case "$cache" in ''|on) ;; *) warn "$tool : cache invalide ignoré (on ou vide)"; cache="" ;; esac
+
+  pfile="$profiles/${tool//_/-}/$profile.json"
+  [ -f "$pfile" ] || pfile="$profiles/${tool//_/-}/standard.json"
+  # opencode : garde-fous (secrets, clés, .env, fichiers de dotfiles) ajoutés à tous les profils.
+  # Les interdictions sont aussi posées en policies : une permission peut être levée par
+  # l'opencode.json d'un projet (la config la plus proche gagne), une policy globale non.
+  # Les policies ne connaissent pas « ~ » : « ~/x » devient « *x » (chemin absolu ou relatif).
+  if [ "$tool" = opencode ] && [ -f "$guards" ]; then
+    jq -s '.[0] * .[1]
+      | .experimental.policies = ((.experimental.policies // [])
+          + [.permissions[]? | select(.effect == "deny")
+             | {action: "tool.use", resource: (.action + ":" + (.resource | sub("^~/"; "*"))), effect: "deny"}])' \
+      "$pfile" "$guards" > "$guard_tmp" && pfile="$guard_tmp"
+  fi
+
+  if [ "$backend" = bedrock ]; then
+    [ -n "$region" ] || region="$(printf '%s' "$acc_line" | cut -f3)"
+    [ -n "$region" ] || region="eu-west-3"
+    valid_region "$region" || { warn "Outil $tool ignoré : région invalide"; continue; }
+  else
+    url="$(printf '%s' "$acc_line" | cut -f3)"
+  fi
+
+  case "$tool:$backend" in
+    claude_code:bedrock|claude_code:litellm)
+      # Une seule fonction pour les deux : le compte est choisi à chaque lancement
+      # (dotfiles-gateway : casquette du dossier, DOTFILES_GATEWAY, défaut commun).
+      # Sans compte autorisé, claude démarre quand même, sans passerelle.
+      cat >> "$tools_tmp" <<'EOF'
+
+# Claude Code : compte IA choisi au lancement selon le dossier (dotfiles-gateway)
+# Aucune clé dans l'environnement du shell ni dans la ligne de commande : LiteLLM passe
+# par l'apiKeyHelper (dotfiles-api-key), Bedrock par un sous-shell qui ne vit que le
+# temps de claude. CLAUDE_CODE_SUBPROCESS_ENV_SCRUB : rien n'est transmis aux commandes de l'agent.
+claude() {
+  local _l _t _acc _s _r _mo _tok _m; local -a _a
+  _m="$(dotfiles-mcp-config 2>/dev/null)"; [ -z "$_m" ] || _a=(--mcp-config "$_m")
+  if ! _l="$(dotfiles-gateway claude-code --launch)"; then
+    [ -z "${DOTFILES_GATEWAY:-}" ] || return 1   # compte demandé mais refusé : on ne lance pas
+    echo "⚠ claude démarre sans passerelle IA (voir ci-dessus)" >&2
+    command claude "${_a[@]}" "$@"; return
+  fi
+  IFS=$'\037' read -r _t _acc _s _r _mo <<<"$_l"
+  case "$_t" in
+    litellm)
+      env -u ANTHROPIC_BASE_URL dotfiles-api-key "$_acc" >/dev/null || { echo "✗ Clé « $_acc » illisible (trousseau verrouillé ? → secret unlock)" >&2; return 1; }
+      ( export CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+        [ -z "$_mo" ] || export ANTHROPIC_MODEL="$_mo"
+        command claude --settings "$_s" "${_a[@]}" "$@" ) ;;
+    bedrock)
+      _tok="$(secret get "$_acc")" || return 1
+      ( export AWS_BEARER_TOKEN_BEDROCK="$_tok" CLAUDE_CODE_USE_BEDROCK=1 AWS_REGION="$_r" CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1
+        [ -z "$_mo" ] || export ANTHROPIC_MODEL="$_mo"
+        command claude "${_a[@]}" "$@" ) ;;
+  esac
+}
+EOF
+      # Réglages globaux (~/.claude/settings.json, lus aussi par l'extension d'éditeur et
+      # l'appli de bureau) : seulement le défaut commun, ou le compte de l'outil quand il
+      # n'y a pas de casquettes. Un compte de casquette n'y est jamais écrit.
+      gacct="$(gateway_global_account "$account")"
+      if [ -n "$gacct" ] && [ "$(gateway_type "$gacct")" = litellm ]; then
+        gurl="$(awk -F'\t' -v n="$gacct" '$1 == n { print $3; exit }' "$DOTFILES_ACCOUNTS_TSV")"
+        printf '\n# Claude Code global → LiteLLM %s (compte %s)\n' "$gurl" "$gacct" >> "$tools_tmp"
+        # « ~ » plutôt que le chemin complet : le réglage reste le même d'un Mac à l'autre (export)
+        # shellcheck disable=SC2088  # tilde gardé tel quel : Claude Code lance apiKeyHelper dans un shell, qui le développe
+        extra="$(jq -n --arg h "~/.local/bin/dotfiles-api-key $gacct" --arg url "$gurl" \
+          '{apiKeyHelper: $h, env: {ANTHROPIC_BASE_URL: $url}}')"
+        json_merge "$HOME/.claude/settings.json" "$pfile" "$extra" && ok "Claude Code → LiteLLM ($gacct, réglages globaux ; les autres comptes au lancement)"
+      else
+        json_merge "$HOME/.claude/settings.json" "$pfile" && ok "Claude Code → passerelle choisie au lancement (compte par défaut : $account)"
+      fi
+      ;;
+    opencode:bedrock|opencode:litellm)
+      # Une seule fonction : le compte est choisi à chaque lancement (dotfiles-gateway) et
+      # sa configuration (fournisseur, modèles) est passée en ligne à opencode, avec la clé.
+      # --standalone : serveur privé du processus, donc une clé par session ; seulement pour
+      # l'interface et « run » (les autres sous-commandes n'ont pas ce drapeau).
+      cat >> "$tools_tmp" <<'EOF'
+
+# opencode : compte IA choisi au lancement selon le dossier (dotfiles-gateway)
+# DOTFILES_AGENT=opencode : marqueur lu par dotfiles (caller_agent) pour donner aux commandes de l'agent
+# le jeton git de son compte agent. Posé seulement pour l'interface et « run »; les autres sous-commandes passent telles quelles.
+# La clé ne vit que dans le sous-shell du lancement ; sans compte autorisé, opencode ne démarre pas
+# (il enverrait ses requêtes sans clé).
+opencode() {
+  local _l _t _acc _j _r _tok _sub="" _sa=""
+  case "${1:-}" in
+    -h|--help|-v|--version) command opencode "$@"; return ;;
+    run|mini) _sub="$1"; shift; _sa=--standalone ;;
+    ''|-*) _sa=--standalone ;;
+    *) if [ -d "$1" ]; then _sa=--standalone; else command opencode "$@"; return; fi ;;
+  esac
+  _l="$(dotfiles-gateway opencode --launch)" || { echo "✗ opencode ne démarre pas : aucun compte IA autorisé ici" >&2; return 1; }
+  IFS=$'\037' read -r _t _acc _j _r _ <<<"$_l"
+  case "$_t" in
+    litellm)
+      _tok="$(env -u ANTHROPIC_BASE_URL dotfiles-api-key "$_acc")" || { echo "✗ Clé « $_acc » illisible (trousseau verrouillé ? → secret unlock)" >&2; return 1; }
+      ( export DOTFILES_AGENT=opencode LITELLM_API_KEY="$_tok" OPENCODE_CONFIG_CONTENT="$_j"
+        command opencode ${_sub:+"$_sub"} ${_sa:+"$_sa"} "$@" ) ;;
+    bedrock)
+      _tok="$(secret get "$_acc")" || return 1
+      ( export DOTFILES_AGENT=opencode AWS_BEARER_TOKEN_BEDROCK="$_tok" AWS_REGION="$_r" OPENCODE_CONFIG_CONTENT="$_j"
+        command opencode ${_sub:+"$_sub"} ${_sa:+"$_sa"} "$@" ) ;;
+  esac
+}
+EOF
+      # Configuration globale (~/.config/opencode/opencode.json) : seulement le défaut commun,
+      # ou le compte de l'outil sans casquettes. Un compte de casquette n'y est jamais écrit.
+      gacct="$(gateway_global_account "$account")"
+      gtype=""; [ -z "$gacct" ] || gtype="$(gateway_type "$gacct")"
+      oc="$HOME/.config/opencode/opencode.json"
+      case "$gtype" in
+        litellm)
+          IFS="$US" read -r gurl gmodels gmodel gctx < <(awk -F'\t' -v n="$gacct" '$1 == n { print $3 "\037" $4 "\037" $5 "\037" $6; exit }' "$DOTFILES_ACCOUNTS_TSV")
+          if [ -z "$gmodels" ]; then
+            warn "opencode : le compte $gacct n'a aucun modèle (dotfiles set account $gacct models …)"
+            json_merge "$oc" "$pfile"
+          else
+            case ",$gmodels," in *",$small_model,"*) ;; *)
+              [ -z "$small_model" ] || warn "opencode : small_model « $small_model » absent de models, ignoré"
+              small_model="" ;;
+            esac
+            if [ "$cache" = on ]; then
+              case ",$gmodels," in *[Cc]laude*) ;; *) warn "opencode : cache sans effet, aucun modèle Claude dans models" ;; esac
+            fi
+            extra="$(opencode_config_json litellm "$gurl" "$gmodels" "$gmodel" "$small_model" "$input_limit" "$cache" "$gctx")"
+            if json_merge "$oc" "$pfile" "$extra"; then
+              # La liste des modèles est remplacée (pas fusionnée) : un modèle retiré disparaît.
+              tmp="$(mktemp)"
+              jq --argjson e "$extra" '.providers.litellm.models = $e.providers.litellm.models' "$oc" > "$tmp" && mv "$tmp" "$oc"
+              ok "opencode → LiteLLM ($gacct, modèles : $gmodels ; réglages globaux, les autres comptes au lancement)"
+            fi
+          fi ;;
+        bedrock)
+          extra='{}'
+          if [ "$gacct" = "$account" ] && [ -n "$model" ]; then
+            case "$model" in amazon-bedrock/*) ;; *) model="amazon-bedrock/$model" ;; esac
+            extra="$(jq -n --arg m "$model" '{model: $m}')"
+          fi
+          # Option : modèle moins cher pour le sous-agent explore (lecture et recherche de code)
+          if [ -n "$small_model" ]; then
+            case "$small_model" in amazon-bedrock/*) ;; *) small_model="amazon-bedrock/$small_model" ;; esac
+            extra="$(jq --arg s "$small_model" '. + {agents: {explore: {model: $s}}}' <<<"$extra")"
+          fi
+          [ -z "$input_limit" ] || warn "opencode (Bedrock) : input_limit ignoré (modèles du catalogue)"
+          [ -z "$cache" ] || warn "opencode (Bedrock) : cache ignoré (opencode le gère seul pour Bedrock)"
+          json_merge "$oc" "$pfile" "$extra" && ok "opencode → Bedrock ($gacct)" ;;
+        *) json_merge "$oc" "$pfile" && ok "opencode → compte choisi au lancement (par défaut : $account)" ;;
+      esac
+      ;;
+    *) warn "Outil inconnu ignoré : $tool" ;;
+  esac
+done
+
+mv "$tools_tmp" "$zsh_gen/tools.zsh"
+
+# Claude Code n'est plus branché sur LiteLLM (retiré ou passé à Bedrock) : retirer
+# la passerelle et l'apiKeyHelper posés par dotfiles, s'ils n'ont pas été modifiés.
+cs="$HOME/.claude/settings.json"; ca="$cs.dotfiles-applied"
+if ! grep -q '^# Claude Code global → LiteLLM' "$zsh_gen/tools.zsh" && [ -f "$cs" ] && [ -f "$ca" ] \
+   && jq -e '.apiKeyHelper // empty' "$ca" >/dev/null 2>&1; then
+  ctmp="$(mktemp "$cs.XXXXXX")"
+  jq --slurpfile a "$ca" '
+    ($a[0]) as $a
+    | if .apiKeyHelper == $a.apiKeyHelper then del(.apiKeyHelper) else . end
+    | if .env.ANTHROPIC_BASE_URL != null and .env.ANTHROPIC_BASE_URL == $a.env.ANTHROPIC_BASE_URL then del(.env.ANTHROPIC_BASE_URL) else . end
+    | if .env == {} then del(.env) else . end' "$cs" > "$ctmp" && mv "$ctmp" "$cs" || rm -f "$ctmp"
+  atmp="$(mktemp "$ca.XXXXXX")"
+  jq 'del(.apiKeyHelper) | del(.env.ANTHROPIC_BASE_URL) | if .env == {} then del(.env) else . end' "$ca" > "$atmp" && mv "$atmp" "$ca" || rm -f "$atmp"
+fi
+
+# ── Serveurs MCP (Claude Code et opencode) ───────────────────────────────────
+# Une seule liste ([[data.mcp]]) génère les deux configs : mcpServers de
+# ~/.claude.json, et mcp.servers d'opencode.json (si opencode est configuré).
+# Seuls les serveurs déclarés par dotfiles sont gérés (notés dans *-mcp.json) :
+# un serveur retiré de la config disparaît, sauf s'il a été modifié à la main ;
+# ceux ajoutés autrement (claude mcp add…) ne sont jamais touchés.
+# Un jeton n'est jamais écrit : le serveur est lancé par dotfiles-secret-exec,
+# qui le lit dans le trousseau au démarrage. Un serveur distant à en-tête
+# d'authentification passe par mcp-remote (version épinglée : DOTFILES_MCP_REMOTE),
+# qui reçoit le jeton de la même façon.
+# mcp_build claude|opencode [CASQUETTE] → objet { nom: serveur }. Sans casquette : les
+# serveurs valables partout (liste locale, casquette commun) ; avec : ceux de cette casquette.
+mcp_build() {
+  jq --arg tool "$1" --arg cas "${2:-commun}" --arg exec "$HOME/.local/bin/dotfiles-secret-exec" --arg remote "$DOTFILES_MCP_REMOTE" "$MCP_JQ_DEFS"'
+    [merged[]
+     | select(.casq == $cas)
+     | select((.name // "") | test(nm))
+     | select((.tools // ["claude", "opencode"]) | strs | index($tool))
+     | select(portee != "compte")
+     | (.vars // {} | obj) as $vars
+     | (if (.url // "") != "" and (.header // "") != "" and (.secret // "") != "" then
+          {cmd: ["npx", "-y", $remote, .url, "--header", (.header + ":{{DOTFILES_MCP_HEADER}}")],
+           pairs: ["DOTFILES_MCP_HEADER=" + .secret + (if (.header_prefix // "") != "" then ":" + .header_prefix else "" end)]}
+        elif (.url // "") != "" then {url: .url}
+        else {cmd: (.command // [] | strs),
+              pairs: (.secrets // {} | obj | to_entries | map(.key + "=" + .value))} end) as $s
+     | select(($s.url // "") != "" or ($s.cmd | length) > 0)
+     | (if ($s.pairs // []) | length > 0 then [$exec] + $s.pairs + ["--"] + $s.cmd else $s.cmd end) as $full
+     | {key: .name, value:
+         (if ($s.url // "") != "" then
+            (if $tool == "claude" then {type: "http", url: $s.url} else {type: "remote", url: $s.url} end)
+          elif $tool == "claude" then {type: "stdio", command: $full[0], args: $full[1:], env: $vars}
+          else {type: "local", command: $full} + (if $vars == {} then {} else {environment: $vars} end) end)}
+    ] | from_entries' "$state"
+}
+# mcp_apply FICHIER CHEMIN_JSON ÉTAT VOULU LIBELLÉ — ex. mcp_apply ~/.claude.json '["mcpServers"]' …
+mcp_apply() {
+  local file="$1" path="$2" mine="$3" want="$4" label="$5" had='{}' tmp
+  [ -f "$mine" ] && jq -e . "$mine" >/dev/null 2>&1 && had="$(cat "$mine")"
+  [ "$want" != '{}' ] || [ "$had" != '{}' ] || return 0
+  if [ -s "$file" ] && ! jq -e . "$file" >/dev/null 2>&1; then
+    warn "$file n'est pas du JSON valide : serveurs MCP non mis à jour"; return 0
+  fi
+  mkdir -p "$(dirname "$file")"
+  [ -s "$file" ] || echo '{}' > "$file"
+  tmp="$(mktemp "$file.XXXXXX")"
+  if jq --argjson want "$want" --argjson had "$had" --argjson p "$path" '
+      (getpath($p) // {} | with_entries(select(.key as $k
+          | $had[$k] == null or .value != $had[$k] or $want[$k] != null)) + $want) as $m
+      | if $m == {} then delpaths([$p]) | (if ($p | length) > 1 and getpath($p[:-1]) == {} then delpaths([$p[:-1]]) else . end)
+        else setpath($p; $m) end' "$file" > "$tmp"; then
+    chmod 600 "$tmp"; mv "$tmp" "$file"
+    printf '%s\n' "$want" > "$mine"
+    [ "$want" = '{}' ] || ok "$label : $(jq 'length' <<<"$want") serveur(s) MCP"
+  else rm -f "$tmp"; warn "$label : serveurs MCP non mis à jour"; fi
+}
+mcp_apply "$HOME/.claude.json" '["mcpServers"]' "$DOTFILES_CONFIG_DIR/claude-mcp.json" "$(mcp_build claude)" "Claude Code"
+if jq -e '.tools.opencode' "$state" >/dev/null 2>&1; then
+  mcp_apply "$HOME/.config/opencode/opencode.json" '["mcp","servers"]' "$DOTFILES_CONFIG_DIR/opencode-mcp.json" "$(mcp_build opencode)" "opencode"
+fi
+
+# Connecteurs partagés qui dépendent d'une casquette (ADR 0004 § 3) : jamais dans la
+# config globale, pour qu'une session pro ne voie pas ceux du perso.
+# · Claude Code : un fichier par casquette (mcp/claude-<casquette>.json), que la
+#   fonction claude() passe à --mcp-config selon le dossier (dotfiles-mcp-config) ;
+#   les serveurs de ~/.claude.json restent chargés en plus.
+# · opencode : son service est unique pour la machine et garde l'environnement de
+#   son démarrage, donc rien ne se règle au lancement. Les serveurs vont dans un
+#   opencode.json à la racine du dossier de chaque compte git de la casquette
+#   (config de projet, fusionnée avec la globale).
+mcp_shared_problems "$state" | while IFS="$(printf '\t')" read -r n why; do warn "Connecteur partagé « $n » ignoré : $why"; done
+mkdir -p "$DOTFILES_CONFIG_DIR/mcp"
+want_cas="$(jq -r "$MCP_JQ_DEFS"'[merged[] | select(.casq != "commun") | .casq] | unique[]' "$state" | tr '\n' ' ')"
+oc_want='{}'
+for c in $want_cas; do
+  cj="$(mcp_build claude "$c")"
+  if [ "$cj" != '{}' ]; then
+    ctmp="$(mktemp "$DOTFILES_CONFIG_DIR/mcp/.c.XXXXXX")"
+    jq -n --argjson s "$cj" '{mcpServers: $s}' > "$ctmp" && chmod 600 "$ctmp" && mv "$ctmp" "$DOTFILES_CONFIG_DIR/mcp/claude-$c.json" || rm -f "$ctmp"
+    ok "Claude Code, casquette $c : $(jq length <<<"$cj") connecteur(s) partagé(s)"
+  fi
+  if jq -e '.tools.opencode' "$state" >/dev/null 2>&1; then
+    oj="$(mcp_build opencode "$c")"
+    if [ "$oj" != '{}' ]; then
+      for acc in $(casquettes_load; printf '%s\n' "$_CASQ_MAP" | awk -F'\t' -v c="$c" '$1 == c && $2 != "" { print $2 }'); do
+        d="$(awk -F'\t' -v n="$acc" '$1 == n && ($2 == "github" || $2 == "gitlab") { print $5; exit }' "$DOTFILES_ACCOUNTS_TSV")"
+        [ -n "$d" ] || continue
+        oc_want="$(jq -c --arg d "$d" --argjson s "$oj" '.[$d] = {mcp: {servers: $s}}' <<<"$oc_want")"
+      done
+    fi
+  fi
+done
+# Fichiers de casquette qui n'ont plus de connecteur
+for f in "$DOTFILES_CONFIG_DIR"/mcp/claude-*.json; do
+  [ -e "$f" ] || continue
+  c="${f##*/claude-}"; c="${c%.json}"
+  case " $want_cas " in *" $c "*) ;; *) rm -f "$f" ;; esac
+done
+# opencode.json par dossier : posé seulement là où il n'existe pas (ou n'a pas été
+# modifié depuis), retiré quand il n'est plus voulu et n'a pas été modifié.
+oc_mine="$DOTFILES_CONFIG_DIR/opencode-mcp-dirs.json"; oc_had='{}'; oc_out='{}'
+[ -f "$oc_mine" ] && jq -e . "$oc_mine" >/dev/null 2>&1 && oc_had="$(cat "$oc_mine")"
+for d in $(jq -r 'keys[]' <<<"$oc_want"); do
+  f="$d/opencode.json"; new="$(jq -cS --arg d "$d" '.[$d]' <<<"$oc_want")"
+  old="$(jq -cS --arg d "$d" '.[$d] // empty' <<<"$oc_had")"
+  cur=""; [ -f "$f" ] && { cur="$(jq -cS . "$f" 2>/dev/null)" || cur="?"; }
+  if [ ! -e "$f" ] || [ "$cur" = "$new" ] || { [ -n "$old" ] && [ "$cur" = "$old" ]; }; then
+    [ "$cur" = "$new" ] || { mkdir -p "$d"; jq . <<<"$new" > "$f"; ok "opencode : connecteurs partagés dans $f"; }
+    oc_out="$(jq -c --arg d "$d" --argjson n "$new" '.[$d] = $n' <<<"$oc_out")"
+  else
+    warn "opencode : $f existe déjà et n'est pas le nôtre : connecteurs de la casquette non posés (mets-y les serveurs à la main, ou déplace ce fichier)"
+    [ -z "$old" ] || oc_out="$(jq -c --arg d "$d" --argjson n "$old" '.[$d] = $n' <<<"$oc_out")"
+  fi
+done
+for d in $(jq -r 'keys[]' <<<"$oc_had"); do
+  jq -e --arg d "$d" 'has($d)' <<<"$oc_want" >/dev/null && continue
+  f="$d/opencode.json"; old="$(jq -cS --arg d "$d" '.[$d]' <<<"$oc_had")"
+  if [ -f "$f" ] && [ "$(jq -cS . "$f" 2>/dev/null)" = "$old" ]; then rm -f "$f"
+  elif [ -f "$f" ]; then oc_out="$(jq -c --arg d "$d" --argjson n "$old" '.[$d] = $n' <<<"$oc_out")"; fi
+done
+if [ "$oc_out" != '{}' ] || [ "$oc_had" != '{}' ]; then printf '%s\n' "$oc_out" > "$oc_mine"; fi
+
+# ── Langages (mise) ──────────────────────────────────────────────────────────
+# Fichier dans conf.d : ~/.config/mise/config.toml reste libre pour `mise use -g`.
+# Toujours écrit, même sans langage, pour que le mode paranoïaque s'applique.
+mise_conf="$HOME/.config/mise/conf.d/dotfiles.toml"
+paranoid="$(jq -r 'if .mise_paranoid == false then "false" else "true" end' "$state")"
+rt_rows="$(jq -r '(.runtimes // {}) | to_entries[] | [.key, (.value.version // "")] | join("\u001f")' "$state")"
+tool_lines="" enable=""
+while IFS="$US" read -r rt ver; do
+  [ -n "$rt" ] || continue
+  runtime_known "$rt" || { warn "Langage inconnu ignoré : $rt"; continue; }
+  case "$ver" in *'"'*|*'\'*|*' '*) warn "Version invalide ignorée pour $rt : $ver"; continue ;; esac
+  [ -n "$ver" ] && tool_lines="$tool_lines$rt = \"$ver\"
+"
+  if [ "$(runtime_field "$rt" 3)" = o ]; then enable="$enable${enable:+, }\"$rt\""; fi
+done <<RUNTIMES_EOF
+$rt_rows
+RUNTIMES_EOF
+mkdir -p "$(dirname "$mise_conf")"
+{
+  printf '%s\n\n[tools]\n%s\n' "$header" "$tool_lines"
+  printf '[settings]\n'
+  printf '# Mode paranoïaque : toute config de projet (mise.toml…) doit être approuvée\n'
+  printf '# (mise trust), et ré-approuvée si son contenu change. Désactivable : mise_paranoid = false\n'
+  printf 'paranoid = %s\n' "$paranoid"
+  printf '# Lit les fichiers de version des projets (.nvmrc, .python-version, packageManager pour yarn/pnpm…)\n'
+  printf 'idiomatic_version_file_enable_tools = [%s]\n' "$enable"
+  printf '# …mais pas la version de Node dans package.json (changements surprises)\n'
+  printf 'idiomatic_version_file_disable_files = ["node:package.json"]\n'
+} > "$mise_conf"
+
+# ── Catalogue d'outils (Homebrew) ────────────────────────────────────────────
+# Brewfile complet de la machine : socle du dépôt + outils déclarés.
+# Sert à « dotfiles app sync » et à la réinstallation.
+bf_tmp="$(mktemp "$DOTFILES_CONFIG_DIR/.Brewfile.XXXXXX")"
+{
+  printf '%s\n\n' "$header"
+  [ -f "$DOTFILES_SOCLE" ] && cat "$DOTFILES_SOCLE"
+  printf '\n# Catalogue : dotfiles app add / remove\n'
+} > "$bf_tmp"
+# CLI npm / Python / Rust : un fichier mise à part (conf.d), installé par « mise install »
+ma_tmp="$(mktemp "$DOTFILES_CONFIG_DIR/.mise-apps.XXXXXX")"
+printf '%s\n\n[tools]\n' "$header" > "$ma_tmp"
+jq -r '(.apps // [])[] | [(.source // "brew"), (.name // "")] | join("\u001f")' "$state" |
+while IFS="$US" read -r src name; do
+  case "$src" in
+    brew|cask)
+      valid_app "$name" || { warn "Outil ignoré : nom invalide « $name »"; continue; }
+      printf '%s "%s"\n' "$src" "$name" >> "$bf_tmp" ;;
+    npm|pypi|cargo)
+      printf '%s' "$name" | grep -Eq '^@?[A-Za-z0-9][A-Za-z0-9._/-]*$' || { warn "Outil ignoré : nom invalide « $name »"; continue; }
+      printf '"%s:%s" = "latest"\n' "$src" "$name" >> "$ma_tmp" ;;
+    *) warn "Outil ignoré : source inconnue « $src » ($name)" ;;
+  esac
+done
+mv "$bf_tmp" "$DOTFILES_BREWFILE"
+mkdir -p "$(dirname "$DOTFILES_MISE_APPS")"
+mv "$ma_tmp" "$DOTFILES_MISE_APPS"
+
+[ -z "$(brain_dir)" ] || { mkdir -p "$DOTFILES_STATE_DIR"; brain_acces_stamp > "$DOTFILES_STATE_DIR/brain-acces.stamp"; }
+ok "Config des comptes, outils, langages et catalogue générée"

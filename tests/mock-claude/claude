@@ -1,0 +1,5 @@
+#!/bin/bash
+# Faux claude interactif : une ligne par lancement dans $MOCK_CLAUDE_LOG, avec ce que
+# l'outil reçoit (arguments, drapeaux d'environnement). Jamais la valeur d'une clé.
+set_flag() { [ -n "${!1:-}" ] && echo set || echo no; }
+echo "args=$* | model=${ANTHROPIC_MODEL:-} scrub=${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:-} discovery=${CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY:-} usebedrock=${CLAUDE_CODE_USE_BEDROCK:-} region=${AWS_REGION:-} bedrockkey=$(set_flag AWS_BEARER_TOKEN_BEDROCK) authtoken=$(set_flag ANTHROPIC_AUTH_TOKEN) apikey=$(set_flag ANTHROPIC_API_KEY)" >> "${MOCK_CLAUDE_LOG:-/dev/null}"

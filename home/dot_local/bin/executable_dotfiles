@@ -1,0 +1,401 @@
+#!/bin/bash
+# dotfiles — gestion des comptes (git, LiteLLM, Bedrock), des outils IA et des langages.
+# La source de vérité est ~/.config/chezmoi/chezmoi.toml (section [data]).
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage : dotfiles <commande>
+
+Comptes
+  account add [--type T] [--casquette C] [--no-apply]
+                                        Ajoute un compte (github, gitlab, ghcr, service, litellm, bedrock)
+  account list [--json]                 Liste les comptes et l'expiration de leur jeton
+  account remove <nom>                  Retire un compte (dossier supprimé seulement si tu confirmes)
+  account agent <compte> [--retirer]    Jeton réduit pour les agents IA, rattaché au compte git
+
+Dépôts au bon endroit (le dossier choisit le compte : jeton, identité, casquette)
+  clone <adresse> [--compte <nom>]      Clone dans le dossier du compte qui correspond à l'hôte et au propriétaire
+  move <dossier> <compte> [-y]          Range un dépôt mal placé dans le dossier d'un compte
+  hooks [list]                          Dépôts qui ont leurs propres hooks (husky) : actifs, inactifs, masquant gitleaks
+  hooks activer [dossier] [--retirer]   Active les hooks husky d'un projet, sans rien changer à ce qu'il versionne
+
+Commits signés (clé SSH par compte, phrase de passe dans le trousseau)
+  sign on <compte>                      Crée la clé si besoin et signe commits et tags de ce compte
+  sign off <compte> · sign list
+
+Outils IA
+  tool add <claude-code|opencode> [--no-apply]
+  tool list [--modeles]                 Outils configurés (--modeles : la liste des modèles déclarés)
+  tool remove <outil>
+
+Serveurs MCP (Claude Code et opencode, depuis une seule liste)
+  mcp add <nom> [--var NOM=valeur]… [--secret NOM]… [--tools claude,opencode] -- <commande> [arguments…]
+                                        Serveur lancé par une commande ; --secret : jeton demandé à l'invite,
+                                        rangé dans le trousseau, fourni dans NOM au démarrage, jamais écrit
+  mcp add <nom> --url <adresse> [--header <Nom>[:<préfixe>]]
+                                        Serveur distant ; avec --header, le jeton (trousseau) passe par mcp-remote
+  mcp adopt                             Reprend les serveurs configurés à la main (jetons en clair → trousseau)
+  mcp list · mcp remove <nom>
+
+Catalogue d'outils (Homebrew, et CLI npm / Python / Rust via mise)
+  app add <nom> [--cask|--formula]      Installe un outil et l'ajoute au catalogue
+  app add <nom> --npm|--pipx|--cargo    CLI npm, Python ou Rust, installé par mise (ou npm:<nom>…)
+  app remove <nom> [--cask|--formula…]  Le désinstalle, propose de retirer ses dépendances
+  app list                              Socle et catalogue, avec leur état
+  app adopt [<nom>]                     Déclare ce qui a été installé à la main
+  app sync                              Installe ce qui manque (socle + catalogue)
+  app ignore <nom> · app unignore <nom> Ne plus signaler un outil installé hors catalogue (ou annuler)
+
+Réglages macOS (déclarés comme les outils : écart dans status, dotfiles clean le corrige)
+  pref list                             Le catalogue (Dock, Finder, clavier, captures) : voulu et actuel
+  pref add <réglage> <valeur>           Déclare un réglage et l'applique (ex. dock.masquer oui)
+  pref remove <réglage> · pref sync     Ne plus le déclarer (la valeur reste) · réappliquer ce qui diffère
+
+Langages (via mise)
+  runtime add [<langage>] [--no-apply]  node, yarn, pnpm, python, uv, rust, bun (sans nom : un menu)
+  runtime list                          Versions déclarées et versions installées
+  runtime remove <langage>
+
+Réglages
+  set account <nom> <champ> <valeur>    Champs : host, login, email, fullname (git) ; url (LiteLLM) ; region (Bedrock) ;
+                                        casquette (module brain)
+  set tool <outil> <champ> <valeur>     Champs : model, models (liste séparée par des virgules), region,
+                                        profile (standard, econome), et pour opencode :
+                                        small_model (modèle du sous-agent explore),
+                                        input_limit (tokens avant compaction),
+                                        cache (on = cache de prompt sur les modèles Claude)
+                                        Valeur vide ("") = retirer le champ
+  models [compte]                       Modèles proposés par une passerelle LiteLLM (par défaut : le compte utilisé ici)
+  ia                                    Comptes IA : celui utilisé ici (●), le défaut, ceux interdits ici
+  ia use <compte>                       Compte de la casquette du dossier courant (hors casquette : le défaut)
+  ia default <compte|"">                Compte des dossiers sans passerelle (un compte commun) ; "" = retirer
+                                        Ponctuel : DOTFILES_GATEWAY=<compte> claude
+  cache-test [modèle]                   Vérifie que la passerelle applique le cache de prompt
+                                        (deux petits appels payants)
+  Tout se règle aussi à la main : chezmoi edit-config, puis chezmoi apply
+
+État du Mac
+  status [--json] [--cached [--max-age MIN]]
+                                        Dérive (déclaré vs installé), dépendances orphelines,
+                                        jetons, espace récupérable, mises à jour.
+                                        --cached : réutilise le dernier calcul s'il a moins de MIN min (60)
+  clean [--dry-run]                     Pour chaque écart : supprimer, adopter, ignorer ou passer ;
+                                        dépendances orphelines, caches. Rien sans confirmation
+
+Barre des menus (SwiftBar)
+  menubar on | off                      Icône d'état dans la barre des menus, recalculée toutes les heures
+  menubar refresh                       Recalcule l'état maintenant
+  upgrade [<paquet>]                    Tout mettre à jour (brew et mise), ou un seul paquet Homebrew
+  update [-y] [--no-verify]             Met à jour dotfiles : vérifie la signature des commits, aperçu, puis chezmoi apply
+  update --revenir [-y]                 Revient à la version d'avant la dernière mise à jour (mises à jour suspendues)
+  trust [init [--force]]                Clés de confiance figées sur ce Mac (signatures des mises à jour)
+
+Modules (facultatifs)
+  module list                           Modules actifs ou non
+  module add brain [--remote ADRESSE] [--account C] [--local] [--casquette NOM]
+                                        Contexte, mémoire et skills pour tes agents IA, branchés sur Claude Code et opencode.
+                                        Sans adresse : dépôt local sur ce Mac, créé avec un modèle de départ.
+                                        Avec : ton dépôt git privé (même vide) est cloné, et partagé entre tes machines
+  module remove brain                   Retire les liens et le hook (le dépôt reste)
+  brain status [--json] · brain sync    État du dépôt de contexte · récupérer les nouveautés
+  brain contexte [--json]               Ce qu'une session charge ici : mémoire, fiche, skills, serveurs MCP (≈ tokens)
+  brain refresh                         Remet à niveau liens, hooks et plugin opencode, sans rien cloner
+  brain review [--opencode-session <id|last>] [--transcript <fichier>]
+                                        Revue d'une session à la demande : propose des souvenirs sur une branche à relire
+  brain curate [--dry-run]              Skills inutilisées : signalées à 14 jours, archivées à 30 (jamais les épinglées)
+  brain check [--staged]                Secrets, injections et Unicode invisible (hook de pré-commit du dépôt de contexte)
+  set brain runner <claude-code|opencode> · set brain account <compte> · set brain model <modèle> · set brain owner <prénom>
+  set brain machines on|off             Partager l'état de ce Mac avec tes autres Macs (dépôt distant, ADR 0014)
+                                        Réglages de la revue, propres à ce Mac
+  brain remote <adresse> [--account C]  Relie le dépôt local à un dépôt distant vide et le range dans le dossier du compte
+  brain merge [branche|--all]           Relit puis fusionne les branches de revue (sans argument : la liste)
+  brain scaffold [--casquette N] [--yes]  Ajoute ce qui manque du modèle de départ (jamais d'écrasement)
+  brain skills list [--json] · brain skills lint [--json]
+                                        Skills du dépôt (portée, origine, usage, état) · contrôle en lecture seule
+  brain skills add <nom> --description "…" [--casquette X|--projet Y]
+                                        Crée une skill (commun par défaut), contrôlée, en un commit
+  brain skills adopt [<nom> --vers <portée>]
+                                        Copie une skill non gérée dans le dépôt (jamais de déplacement)
+  brain skills move <nom> --vers <portée> · brain skills archive <nom> · brain skills rm <nom>
+                                        Déplace, archive ou supprime (après confirmation du nom)
+  brain skills update [--yes]           Compare les skills du dépôt au modèle livré avec dotfiles
+  brain skills migrate [--yes]          Range les skills par portée (commun, casquette) et repointe ~/.claude/skills
+  brain skills apply · brain skills clean
+                                        Pose (ou retire) les liens des skills effectives : commun partout, casquette et projet dans le dépôt courant
+  brain compile [casquette] · brain lint [--json]
+                                        Mémoire chaude (MEMOIRE.md : profil + notes, budget 4 000 caractères) et INDEX.md · ménage et contrôles
+  module add cockpit                    Interface de gestion du contenu partagé (demande brain ; compile l'interface, demande npm)
+  module remove cockpit                 Retire l'interface compilée (le clone du cockpit reste)
+  module refresh                        Remet à niveau les modules actifs (liens, hooks, plugin opencode, interface du cockpit) ; dotfiles update le fait
+  cockpit [écran] [--port N] [--no-open]        Sert le cockpit sur 127.0.0.1, au premier plan, et ouvre le navigateur (Ctrl-C pour arrêter)
+  set cockpit port <N>                  Port du cockpit (défaut 8731 ; --port l'emporte pour un lancement)
+
+Casquettes (module brain : pro, perso… dans le dépôt de contexte, un trousseau par casquette)
+  casquette list [--json]               Casquettes, leurs comptes, casquette du dossier courant
+  casquette add <nom> · casquette remove <nom> · casquette quitter <nom>
+  set account <compte> casquette <nom>  Rattache ou déplace un compte ("" = commun)
+  set casquette <nom> passerelle <compte>
+                                        Compte IA des agents de la casquette ("" = retirer)
+  set casquette <nom> symbole <s> · set casquette <nom> couleur <c>
+                                        Son apparence (cockpit, invite, menu) : ■ ● ▲ ★ ⬟ ✚ ▼…, bleu, violet…
+
+Réinstallation
+  export [fichier] [--chiffre] [--force] Exporte la config (comptes, outils, MCP, catalogue…) et ta config
+                                        Claude Code (~/.claude : CLAUDE.md, skills…), sans aucun jeton
+  import <fichier>                      Rejoue un export (chiffré ou non) : config, jetons à saisir, outils, catalogue
+                                        Sur un Mac neuf : ./install.sh --from <fichier>
+  set export dossier <chemin>           Dossier des exports sans nom de fichier ("" = dossier courant)
+  compare <export|mac> [--aligner]      Ce qui diffère de ce Mac : un export, ou un autre Mac (set brain machines on)
+  uninstall [--avec-jetons]             Retire dotfiles de ce Mac, étape par étape (jetons gardés sans l'option)
+
+Divers
+  version                               Version installée (commit du dépôt au dernier chezmoi apply)
+  ici [--json] [--check]                Tout ce qui s'applique ici : casquette, trousseau, git, IA, connecteurs, jetons fournis
+  which [--type T] [--host H]           Compte utilisé dans le dossier courant
+  audit                                 Jetons expirés ou bientôt expirés
+  token renew <compte> [--expires AAAA-MM-JJ]
+                                        Renouvelle un jeton GitHub ou GitLab (GitLab : par l'API, l'ancien est révoqué)
+  incident [<compte>…]                  Un jeton a peut-être fuité : verrouille, révoque et remplace
+  doctor [--rapport]                    Vérifie l'installation (--rapport : diagnostic masqué à coller dans une issue)
+  bench [--detail]                      Mesure le temps de démarrage de zsh (--detail : ce qui coûte)
+  regen                                 Régénère la config sans passer par chezmoi
+EOF
+}
+
+# Version déployée (commit du dépôt au dernier chezmoi apply) et version du dépôt
+dotfiles_version() { cat "$DOTFILES_CONFIG_DIR/version" 2>/dev/null || printf 'inconnue'; }
+repo_dir() { awk -F'"' '/^[ \t]*sourceDir[ \t]*=/ { print $2; exit }' "$CHEZMOI_CONFIG" 2>/dev/null; }
+repo_version() {
+  local src; src="$(repo_dir)"
+  [ -n "$src" ] && git -C "$src" rev-parse --short HEAD 2>/dev/null
+}
+DOTFILES_BRANCH="${DOTFILES_BRANCH:-main}"
+# repo_fetch — récupère la branche distante (sans rien demander : jeton lu dans le
+# trousseau, échec silencieux s'il est verrouillé ou hors ligne)
+# Lancé par l'agent de la barre des menus (toutes les heures, et à l'ouverture de session), pas par toi :
+# il ne doit rien faire qui sollicite le trousseau (macOS afficherait une demande « de nulle part »).
+background_run() { [ "${DOTFILES_BACKGROUND:-0}" = 1 ] || [ "${XPC_SERVICE_NAME:-}" = io.dotfiles.status ]; }
+repo_fetch() {
+  local src; src="$(repo_dir)"; [ -n "$src" ] || return 1
+  [ "${DOTFILES_NO_FETCH:-0}" = 1 ] && return 1   # tests : pas de réseau
+  [ "${DOTFILES_FETCHED:-0}" = 1 ] && return 0    # déjà récupéré par cette commande (variable locale, non exportée)
+  background_run && return 1                      # git lirait le jeton dans le trousseau : le dernier fetch fait foi
+  GIT_TERMINAL_PROMPT=0 git -C "$src" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 \
+    fetch --quiet origin "$DOTFILES_BRANCH" 2>/dev/null
+}
+# repo_behind — nombre de nouveautés sur origin/main (vide si inconnu)
+repo_behind() {
+  local src; src="$(repo_dir)"; [ -n "$src" ] || return 0
+  git -C "$src" rev-list --count "HEAD..origin/$DOTFILES_BRANCH" 2>/dev/null
+}
+
+# Nouveautés écrites pour toi (NOUVEAUTES.md, #222) ajoutées entre deux versions : lignes « ## date » et « - … »
+news_between() { # news_between DE VERS
+  local src; src="$(repo_dir)"; [ -n "$src" ] || return 0
+  git -C "$src" diff --no-color --unified=0 "$1" "$2" -- NOUVEAUTES.md 2>/dev/null | sed -nE 's/^\+((## |- ).+)$/\1/p'
+}
+news_print() { # news_print < sortie de news_between
+  awk -v b="$C_B" -v d="$C_D" -v z="$C_Z" '/^## / { print "    " d substr($0, 4) z; next } { print "      · " substr($0, 3) }'
+}
+
+ensure_config() {
+  [ -f "$CHEZMOI_CONFIG" ] && return 0
+  mkdir -p "$(dirname "$CHEZMOI_CONFIG")"
+  printf '[data]\nworkspace_root = "~/workspace"\n' > "$CHEZMOI_CONFIG"
+}
+
+workspace_root() {
+  local r
+  r="$(awk -v q="'" '/^[ \t]*workspace_root[ \t]*=/ {
+      v = $0; sub(/^[^=]*=[ \t]*/, "", v); c = substr(v, 1, 1)
+      if (c == "\"" || c == q) { v = substr(v, 2); i = index(v, c); if (i) v = substr(v, 1, i - 1) }
+      print v; exit
+    }' "$CHEZMOI_CONFIG" 2>/dev/null)"
+  expand_tilde "${r:-~/workspace}"
+}
+
+slug() { printf '%s' "$1" | tr 'A-Z_. ' 'a-z---' | tr -cd 'a-z0-9-' | cut -c1-40; }
+
+token_hint() {
+  case "$1" in
+    github)
+      if [ "$2" = github.com ]; then info "  → Crée un jeton « fine-grained » avec expiration : https://github.com/settings/personal-access-tokens"
+      else info "  → Crée un jeton avec expiration : https://$2/settings/tokens"; fi ;;
+    gitlab)  info "  → Crée un jeton avec expiration : https://$2/-/user_settings/personal_access_tokens" ;;
+    service) info "  → Le jeton du service, avec une date d'expiration si possible" ;;
+    ghcr)    info "  → Jeton « classic » avec seulement read:packages (les jetons fine-grained ne marchent pas pour les paquets) :"
+             info "    https://github.com/settings/tokens/new?scopes=read:packages&description=dotfiles-ghcr" ;;
+    bedrock) info "  → Crée une clé API (avec expiration) dans la console AWS : Amazon Bedrock › API keys" ;;
+    litellm) info "  → Ta clé personnelle LiteLLM (note sa date d'expiration)" ;;
+  esac
+}
+
+# Les commandes, un fichier par sujet (#194) : toutes chargées ici, avant l'aiguillage
+# shellcheck source=/dev/null  # les fichiers de cmd/ sont vérifiés à part (tests/shellcheck.sh)
+for _f in "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}"/cmd/*.sh; do . "$_f"; done; unset _f
+
+# usage_group COMMANDE : la partie de l'aide qui la concerne (ses lignes, sous le titre de leur section)
+usage_group() {
+  local g="$1" out
+  case "$g" in casquettes) g=casquette ;; mv) g=move ;; esac
+  out="$(usage | awk -v g="$g" '
+    /^[^ ]/ { if ($0 !~ /^Usage/) { hdr = $0; shown = 0 }; keep = 0; next }
+    /^$/ { keep = 0; next }
+    /^  [^ ]/ { keep = 0; n = split(substr($0, 3), part, " · ")
+                for (i = 1; i <= n; i++) { split(part[i], w, " "); if (w[1] == g) keep = 1 } }
+    keep { if (!shown) { printf "%s%s\n", (seen++ ? "\n" : ""), hdr; shown = 1 }; print }')"
+  [ -n "$out" ] || return 1
+  printf 'Usage : dotfiles %s …\n\n%s\n\n  %sAide complète : dotfiles help%s\n' "$g" "$out" "$C_D" "$C_Z"
+}
+
+# suggest_command MOT : la commande la plus proche, à une faute près (lettre en trop, en moins,
+# changée, ou deux lettres inversées) ; deux fautes seulement pour un mot de 10 lettres ou plus
+suggest_command() {
+  { usage | awk '/^  [a-z]/ { print $1 }'; printf '%s\n' help version; } | sort -u |
+    LC_ALL=C awk -v w="$1" '
+      function lev(a, b,   i, j, la, lb, d, c, x) {
+        la = length(a); lb = length(b)
+        for (i = 0; i <= la; i++) d[i, 0] = i
+        for (j = 0; j <= lb; j++) d[0, j] = j
+        for (i = 1; i <= la; i++) for (j = 1; j <= lb; j++) {
+          c = (substr(a, i, 1) == substr(b, j, 1)) ? 0 : 1
+          x = d[i - 1, j] + 1; if (d[i, j - 1] + 1 < x) x = d[i, j - 1] + 1; if (d[i - 1, j - 1] + c < x) x = d[i - 1, j - 1] + c
+          if (i > 1 && j > 1 && substr(a, i, 1) == substr(b, j - 1, 1) && substr(a, i - 1, 1) == substr(b, j, 1) && d[i - 2, j - 2] + 1 < x) x = d[i - 2, j - 2] + 1
+          d[i, j] = x }
+        return d[la, lb] }
+      { k = lev(w, $1); if (best == "" || k < best) { best = k; cand = $1 } }
+      END { if (best != "" && best > 0 && best <= (length(w) >= 10 ? 2 : 1)) print cand }'
+}
+
+# group_usage_exit COMMANDE SOUS-COMMANDE : sous-commande absente ou inconnue → aide de la commande
+group_usage_exit() {
+  if [ -n "${2:-}" ]; then printf '%s✗%s Sous-commande inconnue : %s %s\n\n' "$(_e $'\033[31m')" "$(_e $'\033[0m')" "$1" "$2" >&2; fi
+  usage_group "$1" >&2; exit 1
+}
+
+# dotfiles __complete MOT… : candidats pour le dernier mot (complétion zsh, home/dot_config/zsh/completions).
+# Lit seulement la config et les fichiers générés : jamais le trousseau.
+complete_values() { # complete_values COMMANDE PARAMÈTRE [SOUS-COMMANDE]
+  case "$2" in
+    "<compte>") toml_accounts | cut -f1 ;;
+    "<casquette>") casquette_names ;;
+    "<outil>") toml_tools | cut -f1 | sed 's/^claude_code$/claude-code/' ;;
+    "<langage>") if [ "${3:-}" = remove ]; then toml_runtimes | cut -f1; else runtime_names; fi ;;
+    "<champ>") case "${3:-}" in
+        account) printf '%s\n' host login email fullname url model models region casquette context ;;
+        tool) printf '%s\n' model models region profile small_model input_limit cache ;;
+        casquette) printf '%s\n' passerelle symbole couleur usage ;; cockpit) echo port ;;
+      esac ;;
+    "<dossier>"|"<fichier>"|"[fichier]") echo :fichiers ;;
+    "<nom>") case "$1" in
+        account|sign) toml_accounts | cut -f1 ;;
+        app) toml_apps | cut -f2 ;;
+        mcp) toml_mcp | cut -f1 ;;
+        casquette) casquette_names ;;
+        set) case "${3:-}" in account) toml_accounts | cut -f1 ;; casquette) casquette_names ;; esac ;;
+      esac ;;
+    "[écran]") printf '%s\n' accueil relire memoire skills connecteurs casquettes ;;
+    "<réglage>") if [ "${3:-}" = remove ]; then prefs_declared | cut -f1; else pref_names; fi ;;
+  esac
+}
+if [ "${1:-}" = __complete ]; then
+  shift
+  { usage | complete_usage "$@" | while IFS= read -r c; do
+      case "$c" in
+        "<"*|"["*) complete_values "${1:-}" "$c" "${2:-}" ;;
+        *) printf '%s\n' "$c" ;;
+      esac
+    done
+    [ $# -gt 1 ] || printf '%s\n' help version
+  } | awk 'NF && !seen[$0]++'
+  exit 0
+fi
+
+# dotfiles help <commande>, dotfiles <commande> --help : seulement l'aide de cette commande
+if [ "${1:-}" = help ] && [ -n "${2:-}" ]; then
+  usage_group "$2" || die "Pas d'aide pour « $2 » → dotfiles help"; exit 0
+fi
+case "${2:-}" in -h|--help|help) if [ -n "${1:-}" ] && usage_group "$1"; then exit 0; fi ;; esac
+
+case "${1:-}" in
+  account)
+    case "${2:-}" in
+      add) shift 2; cmd_account_add "$@" ;;
+      list|ls) cmd_account_list "${3:-}" ;;
+      remove|rm) cmd_account_remove "${3:-}" ;;
+      agent) cmd_account_agent "${3:-}" "${4:-}" ;;
+      *) group_usage_exit account "${2:-}" ;;
+    esac ;;
+  tool)
+    case "${2:-}" in
+      add) shift 2; cmd_tool_add "$@" ;;
+      list|ls) cmd_tool_list "${3:-}" ;;
+      remove|rm) cmd_tool_remove "${3:-}" ;;
+      *) group_usage_exit tool "${2:-}" ;;
+    esac ;;
+  runtime)
+    case "${2:-}" in
+      add) cmd_runtime_add "${3:-}" "${4:-}" ;;
+      list|ls) cmd_runtime_list ;;
+      remove|rm) cmd_runtime_remove "${3:-}" ;;
+      *) group_usage_exit runtime "${2:-}" ;;
+    esac ;;
+  app)
+    sub="${2:-}"; shift 2 2>/dev/null || shift $#
+    case "$sub" in
+      add) cmd_app_add "$@" && { menubar_enabled && { status_compute >/dev/null 2>&1; menubar_ping; }; true; } ;;
+      remove|rm) cmd_app_remove "$@" && { menubar_enabled && { status_compute >/dev/null 2>&1; menubar_ping; }; true; } ;;
+      list|ls) cmd_app_list "${1:-}" ;;
+      adopt) cmd_app_adopt "$@" ;;
+      ignore) cmd_app_ignore "$@" ;;
+      unignore) cmd_app_unignore "$@" ;;
+      sync) cmd_app_sync ;;
+      *) group_usage_exit app "$sub" ;;
+    esac ;;
+  mcp)
+    case "${2:-}" in
+      add) shift 2; cmd_mcp_add "$@" ;;
+      list|ls) cmd_mcp_list ;;
+      remove|rm) cmd_mcp_remove "${3:-}" ;;
+      adopt) cmd_mcp_adopt "${3:-}" ;;
+      *) group_usage_exit mcp "${2:-}" ;;
+    esac ;;
+  module) shift; cmd_module "$@" ;;
+  casquette|casquettes) shift; cmd_casquette "$@" ;;
+  brain)  shift; cmd_brain "$@" ;;
+  cockpit) shift; cmd_cockpit "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  clean)  shift; cmd_clean "$@" ;;
+  export) shift; cmd_export "$@" ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  token) shift; cmd_token "$@" ;;
+  incident) shift; cmd_incident "$@" ;;
+  compare) shift; cmd_compare "$@" ;;
+  pref) shift; cmd_pref "$@" ;;
+  ici) shift; cmd_ici "$@" ;;
+  menubar) cmd_menubar "${2:-}" ;;
+  upgrade) cmd_upgrade "${2:-}" ;;
+  update) shift; cmd_update "$@" ;;
+  clone)  shift; cmd_clone "$@" ;;
+  move|mv) shift; cmd_move "$@" ;;
+  hooks) shift; cmd_hooks "$@" ;;
+  trust) shift; cmd_trust "$@" ;;
+  sign)   shift; cmd_sign "$@" ;;
+  import) shift; cmd_import "$@" ;;
+  set)    shift; cmd_set "$@" ;;
+  models) cmd_models "${2:-}" ;;
+  ia) shift; cmd_ia "$@" ;;
+  cache-test) cmd_cache_test "${2:-}" ;;
+  which)  shift; cmd_which "$@" ;;
+  audit)  "$HOME/.local/bin/secret" audit ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  bench)  shift; cmd_bench "$@" ;;
+  regen)  "$HOME/.local/bin/dotfiles-generate" ;;
+  version|--version|-v) dotfiles_version; echo ;;
+  ""|-h|--help|help) usage ;;
+  *) sug="$(suggest_command "$1")"
+     printf '%s✗%s Commande inconnue : %s%s (version installée : %s)\n' "$(_e $'\033[31m')" "$(_e $'\033[0m')" "$1" \
+       "${sug:+ → tu voulais dire « $sug » ?}" "$(dotfiles_version)" >&2
+     printf '  %sAide : dotfiles help%s\n' "$(_e $'\033[2m')" "$(_e $'\033[0m')" >&2; exit 1 ;;
+esac

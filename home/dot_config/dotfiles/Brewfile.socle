@@ -1,0 +1,23 @@
+# Socle : outils dont dotfiles a besoin. Installés par install.sh (brew bundle),
+# jamais retirés par « dotfiles app remove » ni proposés au nettoyage.
+# Tes propres outils vont dans le catalogue : dotfiles app add <nom>.
+# Claude Code et opencode sont proposés à part : dotfiles tool add …
+
+# Socle : config, comptes, secrets
+brew "git"
+brew "chezmoi"
+brew "jq"
+brew "gh"
+brew "glab"
+brew "gitleaks"
+brew "gnupg"                   # vérifie les fusions de pull request signées par GitHub (dotfiles update)
+brew "git-delta"
+brew "age"                     # export chiffré (dotfiles export --chiffre) et son import
+
+# Shell rapide
+brew "mise"
+brew "starship"
+brew "fzf"
+brew "zoxide"
+brew "zsh-autosuggestions"
+brew "zsh-fast-syntax-highlighting"   # variante rapide de zsh-syntax-highlighting

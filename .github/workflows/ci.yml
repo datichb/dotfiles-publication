@@ -1,0 +1,88 @@
+# CI (#53, ADR 0019) : tests/run.sh, shellcheck et cockpit. Le même fichier sert à l'atelier et au dépôt public ;
+# il se règle selon la visibilité du dépôt.
+#   Atelier (privé, minutes comptées) : jamais à chaque PR.
+#     - une PR qui porte l'étiquette « ci » (à la pose de l'étiquette, puis à chaque push tant qu'elle est là) : Linux ;
+#     - une version (tag v*) : Linux et macOS ;
+#     - le bouton « Run workflow » : Linux, et macOS si coché (une minute macOS compte pour 10).
+#   Dépôt public (minutes gratuites) : chaque push sur main, chaque version et chaque PR, sous Linux et macOS.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, labeled, synchronize, reopened]
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: "Lancer aussi sur macOS (bash 3.2, outils BSD)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # Atelier : une autre étiquette posée sur la PR ne relance rien, un push sur main non plus
+    if: >-
+      (!github.event.repository.private && github.event.action != 'labeled')
+      || github.event_name == 'workflow_dispatch'
+      || startsWith(github.ref, 'refs/tags/')
+      || (github.event.action == 'labeled' && github.event.label.name == 'ci')
+      || (github.event_name == 'pull_request' && github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ci'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: ci-linux-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22" # node --test sur du TypeScript : 22.18 ou plus
+      - name: Dépendances (zsh pour l'invite et le shell, cockpit, parcours navigateur)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zsh
+          npm --prefix cockpit/ui ci
+          npm --prefix tests/ui ci
+          npx --prefix tests/ui playwright-core install --with-deps chromium
+      - name: shellcheck
+        run: tests/shellcheck.sh
+      - name: Types du cockpit
+        run: npx --yes -p typescript@5.9 tsc --noEmit -p cockpit/ui
+      - name: Tests (une partie sautée compte comme un échec)
+        run: CI=1 tests/run.sh
+
+  macos:
+    if: >-
+      (!github.event.repository.private && github.event.action != 'labeled')
+      || startsWith(github.ref, 'refs/tags/')
+      || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    runs-on: macos-15
+    timeout-minutes: 30
+    concurrency:
+      group: ci-macos-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      # Pour les tests seulement (tomllib) : le code livré reste vérifié pour le Python 3.9 d'Apple (tests/py-compat.py)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Dépendances
+        run: |
+          brew install gnupg
+          npm --prefix cockpit/ui ci
+          npm --prefix tests/ui ci
+          npx --prefix tests/ui playwright-core install chromium
+      - name: Tests sous bash 3.2 (une partie sautée compte comme un échec)
+        run: CI=1 /bin/bash tests/run.sh

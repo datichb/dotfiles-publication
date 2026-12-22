@@ -1,0 +1,5 @@
+#!/bin/bash
+# glab — enveloppe de dotfiles : passe à glab le jeton du compte du dossier courant (celui de son
+# compte agent si la commande vient d'un agent IA), puis lance le vrai glab. Voir forge_shim (common.sh).
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+forge_shim glab "$@"

@@ -1,0 +1,299 @@
+{
+  "permissions": [
+    {
+      "action": "read",
+      "resource": "*.env",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.env.*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.ssh/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.aws/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.config/gh/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.config/glab-cli/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/Library/Keychains/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.pem",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.key",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "security",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "security *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*/security *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "secret",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "secret *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*/secret *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git credential*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*dotfiles-git-credential*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*docker-credential-dotfiles*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*dotfiles-secret-exec*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*dotfiles-ssh-askpass*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.npmrc",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.netrc",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.pypirc",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.kube/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.local/share/opencode/auth.json",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.docker/config.json.dotfiles-bak",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.docker/config.json.invalide",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*dotfiles-api-key*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*gh auth token*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*gh auth git-credential*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*GIT_TRACE*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*GIT_CURL_VERBOSE*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git -c*credential*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*credential fill*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*auth status*-t*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*--show-token*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "printenv",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "printenv *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "env",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "env | *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*LITELLM_API_KEY*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "*AWS_BEARER_TOKEN_BEDROCK*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.local/bin/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.local/lib/dotfiles/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/dotfiles/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/chezmoi/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/opencode/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.claude/settings.json",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.claude.json",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.zshrc",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.zshenv",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.zprofile",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.zlogin",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/zsh/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.gitconfig",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/git/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/mise/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.ssh/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "~/Library/LaunchAgents/*",
+      "effect": "deny"
+    }
+  ]
+}

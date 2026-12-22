@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""dotfiles-cockpit — serveur du cockpit (voir docs/adr/0005-cockpit-architecture.md).
+
+Appelé par `dotfiles cockpit`, qui fournit la configuration dans l'environnement.
+Le code est le paquet cockpit/ de ~/.local/lib/dotfiles/ (bibliothèque standard seulement,
+Python 3.9 minimum).
+"""
+import os
+import sys
+from pathlib import Path
+
+
+def lib():
+    for d in (os.environ.get("DOTFILES_LIB"), str(Path(__file__).resolve().parent.parent / "lib" / "dotfiles"),
+              str(Path.home() / ".local/lib/dotfiles")):
+        if d and (Path(d) / "cockpit" / "server.py").is_file():
+            return d
+    return None
+
+
+d = lib()
+if not d:
+    print("Cockpit : bibliothèque absente (~/.local/lib/dotfiles/cockpit) → dotfiles update", file=sys.stderr)
+    sys.exit(1)
+sys.path.append(d)  # à la fin : un module du dossier ne peut pas masquer la bibliothèque standard
+from cockpit.server import main  # noqa: E402
+
+sys.exit(main())

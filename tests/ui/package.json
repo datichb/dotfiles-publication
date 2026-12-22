@@ -1,0 +1,10 @@
+{
+  "name": "dotfiles-tests-ui",
+  "private": true,
+  "description": "Parcours navigateur du cockpit (tests/run.sh, partie « interface »). À part de cockpit/ui : rien de ceci ne s'installe avec le module.",
+  "type": "module",
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "playwright-core": "1.63.0"
+  }
+}

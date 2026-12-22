@@ -1,0 +1,8 @@
+#!/bin/bash
+# SSH_ASKPASS de dotfiles : donne à ssh-keygen la phrase de passe d'une clé de
+# signature, lue dans le trousseau dédié (secret « sign-<compte> »).
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+name="${DOTFILES_SIGN_SECRET:-}"
+case "$name" in sign-*) ;; *) exit 1 ;; esac
+valid_name "$name" || exit 1
+kc_get "$name"

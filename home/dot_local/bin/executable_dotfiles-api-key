@@ -1,0 +1,32 @@
+#!/bin/bash
+# dotfiles-api-key COMPTE — apiKeyHelper de Claude Code pour une passerelle LiteLLM :
+# affiche la clé du compte, lue dans le trousseau dédié. Claude Code l'appelle
+# lui-même (au démarrage, puis toutes les 5 min) : la clé n'est ainsi jamais dans
+# l'environnement de claude, ni dans celui des commandes que lance l'agent.
+# Ne sert que les comptes LiteLLM : ce n'est pas un accès général au trousseau.
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+name="${1:-}"
+valid_name "$name" || exit 1
+[ "$(account_field "$name" 2)" = litellm ] || { echo "dotfiles-api-key : « $name » n'est pas un compte LiteLLM" >&2; exit 1; }
+# L'adresse où Claude Code enverra la clé (#190) : un .claude/settings.json de projet approuvé peut changer
+# ANTHROPIC_BASE_URL (son bloc env passe au-dessus des réglages globaux), et Claude Code transmet son
+# environnement à ce programme. Une autre adresse que celle du compte, ou une adresse vide (l'API
+# d'Anthropic), et la clé n'est pas donnée. Appelé par dotfiles hors de Claude Code : variable absente.
+if [ -n "${ANTHROPIC_BASE_URL+x}" ]; then
+  want="$(account_field "$name" 8)"
+  if [ "${ANTHROPIC_BASE_URL%/}" != "${want%/}" ]; then
+    dest="${ANTHROPIC_BASE_URL:-}"; [ -n "$dest" ] || dest="l'API d'Anthropic"
+    echo "dotfiles-api-key : clé « $name » refusée, elle partirait vers $dest au lieu de ${want} (ANTHROPIC_BASE_URL changé par un réglage de projet ?)" >&2
+    access_log "$name" "clé IA refusée : ${ANTHROPIC_BASE_URL:-adresse vide}"
+    exit 1
+  fi
+fi
+gateway_allowed "$name" || { echo "dotfiles-api-key : le compte « $name » n'est pas autorisé dans ce dossier (casquette « $(casquette_owner "$name") »)" >&2; exit 1; }
+# Serveur local sans clé enregistrée (ADR 0018) : un jeton factice, qu'il ne vérifie pas
+if is_local_url "$(account_field "$name" 8)"; then
+  key="$(kc_get "$name" 2>/dev/null)" || key=local
+  printf '%s\n' "$key"; exit 0
+fi
+key="$(kc_get "$name")" || { echo "dotfiles-api-key : clé « $name » illisible (trousseau verrouillé ? → secret unlock)" >&2; exit 1; }
+access_log "$name" "clé IA"
+printf '%s\n' "$key"

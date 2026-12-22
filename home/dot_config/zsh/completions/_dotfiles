@@ -1,0 +1,6 @@
+#compdef dotfiles
+# Complétion de dotfiles — géré par chezmoi. Les candidats viennent de « dotfiles __complete » :
+# tirés de l'aide (rien à maintenir ici) et des fichiers de config, jamais du trousseau.
+local -a c
+c=("${(@f)$(dotfiles __complete "${(@)words[2,CURRENT]}" 2>/dev/null)}")
+if (( ${c[(I):fichiers]} )); then _files; else compadd -a c; fi

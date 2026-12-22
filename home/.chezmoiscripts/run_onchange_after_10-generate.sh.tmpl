@@ -1,0 +1,27 @@
+#!/bin/bash
+# Relancé par chezmoi dès que la config ([data] de chezmoi.toml), le générateur
+# ou les profils changent : leur contenu (ou empreinte) est inclus ci-dessous.
+# generate : {{ include "dot_local/bin/executable_dotfiles-generate" | sha256sum }}
+# socle    : {{ include "dot_config/dotfiles/Brewfile.socle" | sha256sum }}
+# profils  : {{ include "dot_config/dotfiles/profiles/claude-code/standard.json" | sha256sum }} {{ include "dot_config/dotfiles/profiles/opencode/standard.json" | sha256sum }} {{ include "dot_config/dotfiles/profiles/opencode/econome.json" | sha256sum }}
+# garde-fous : {{ include "dot_config/dotfiles/garde-fous/opencode.json" | sha256sum }}
+# acces     : connecteurs partagés et casquettes du dépôt de contexte (module brain), inclus ci-dessous
+{{- $shared := list -}}
+{{- $acces := "" -}}
+{{- if and (hasKey . "brain") .brain (hasKey . "brain_repo") -}}
+{{-   $dir := .brain_repo | replace "~" (env "HOME") -}}
+{{-   $f := printf "%s/acces/connecteurs.toml" $dir -}}
+{{-   if stat $f -}}
+{{-     $t := output "cat" $f | fromToml -}}
+{{-     if hasKey $t "mcp" }}{{ $shared = $t.mcp }}{{ end -}}
+{{-   end -}}
+{{-   $c := printf "%s/casquettes.toml" $dir -}}
+{{-   if stat $c }}{{ $acces = output "cat" $c | sha256sum }}{{ end -}}
+{{- end }}
+# casquettes : {{ $acces }}
+set -eu
+mkdir -p "$HOME/.config/dotfiles"
+cat > "$HOME/.config/dotfiles/state.json" <<'DOTFILES_STATE_EOF'
+{{ mergeOverwrite (pick . "accounts" "tools" "runtimes" "apps" "mcp" "workspace_root" "mise_paranoid") (dict "mcp_shared" $shared) | toJson }}
+DOTFILES_STATE_EOF
+exec "$HOME/.local/bin/dotfiles-generate" "$HOME/.config/dotfiles/state.json"

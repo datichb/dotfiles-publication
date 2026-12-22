@@ -1,0 +1,21 @@
+# Site de la doc (GitHub Pages du dépôt public, ADR 0019) : le README, NOUVEAUTES.md et docs/, rendus par Jekyll.
+# Source : branche main, dossier racine. Le code n'est pas publié comme pages.
+title: dotfiles
+description: Ton Mac prêt pour le travail en une commande
+lang: fr
+theme: jekyll-theme-primer
+plugins:
+  - jekyll-relative-links       # docs/securite.md#… devient docs/securite.html#…
+  - jekyll-readme-index         # README.md sert de page d'accueil
+  - jekyll-optional-front-matter
+  - jekyll-titles-from-headings
+  - jekyll-default-layout
+relative_links:
+  enabled: true
+exclude:
+  - home
+  - cockpit
+  - tests
+  - publication
+  - install.sh
+  - VERSION

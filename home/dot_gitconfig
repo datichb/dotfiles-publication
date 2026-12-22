@@ -1,0 +1,37 @@
+# ~/.gitconfig — géré par chezmoi. Identité et comptes : ~/.config/git/accounts.gitconfig (généré).
+[user]
+	# Pas d'identité globale : chaque dossier de compte fournit la sienne.
+	# Hors d'un dossier de compte, git refuse de commiter plutôt que d'utiliser un mauvais email.
+	useConfigOnly = true
+[include]
+	path = ~/.config/git/accounts.gitconfig
+[credential]
+	# Vide la liste des helpers (osxkeychain par défaut sur macOS), puis branche le nôtre.
+	helper =
+	helper = !\"$HOME/.local/bin/dotfiles-git-credential\"
+[core]
+	hooksPath = ~/.config/git/hooks
+	pager = delta
+[interactive]
+	diffFilter = delta --color-only
+[delta]
+	navigate = true
+[init]
+	defaultBranch = main
+[fetch]
+	prune = true
+[pull]
+	ff = only
+[push]
+	autoSetupRemote = true
+[merge]
+	conflictStyle = zdiff3
+[rerere]
+	enabled = true
+[alias]
+	st = status -sb
+	lg = log --oneline --graph --decorate -20
+	whoami = !git config user.name && git config user.email
+# Réglages personnels, non gérés par chezmoi (lus en dernier : ils prennent le dessus)
+[include]
+	path = ~/.gitconfig.local

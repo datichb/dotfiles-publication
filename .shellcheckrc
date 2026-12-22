@@ -1,0 +1,3 @@
+# shellcheck (tests/shellcheck.sh, CI #53)
+# SC1112 : les apostrophes typographiques (’) des messages sont voulues (charte du terminal), pas des guillemets oubliés.
+disable=SC1112

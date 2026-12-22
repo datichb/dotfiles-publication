@@ -1,0 +1,39 @@
+#!/bin/bash
+[ -z "${MOCK_CALLS:-}" ] || echo "chezmoi ${1:-}" >> "$MOCK_CALLS"   # TIMING=1 : compte les appels
+# Faux chezmoi : déploie home/ dans $HOME et exécute le script run_onchange
+# avec un état JSON calculé par un vrai parseur TOML (python tomllib).
+src="$REPO/home"
+deploy() { python3 "$(dirname "$0")/chezmoi-deploy.py" "$src" "$HOME"; }   # un seul processus, voir ce fichier
+case "$1" in
+  apply)
+    printf '%s\n' "$*" >> "$HOME/.mock-chezmoi-apply"   # les options reçues, pour les tests
+    # MOCK_APPLY_ASKS=1 : comme chezmoi devant un fichier modifié hors de lui, pose une question et attend la réponse
+    if [ -n "${MOCK_APPLY_ASKS:-}" ]; then read -r _a || { echo "chezmoi: impossible de poser la question (entrée fermée)" >&2; exit 1; }; fi
+    deploy
+    # .chezmoiremove : chemins (relatifs à $HOME) à supprimer ; # = commentaire
+    [ -f "$src/.chezmoiremove" ] && grep -v '^[[:space:]]*\(#\|$\)' "$src/.chezmoiremove" | while IFS= read -r p; do rm -f "$HOME/$p"; done
+    mkdir -p "$HOME/.config/dotfiles"
+    python3 -c '
+import tomllib,json,sys,os
+d=tomllib.load(open(sys.argv[1],"rb")).get("data",{})
+o={k:d[k] for k in ("accounts","tools","runtimes","apps","mcp","workspace_root","mise_paranoid") if k in d}
+# connecteurs partagés du dépôt de contexte (comme le fait le modèle du dépôt)
+if d.get("brain") is True and d.get("brain_repo"):
+    f=os.path.join(os.path.expanduser(d["brain_repo"]),"acces","connecteurs.toml")
+    o["mcp_shared"]=tomllib.load(open(f,"rb")).get("mcp",[]) if os.path.isfile(f) else []
+print(json.dumps(o))' "$HOME/.config/chezmoi/chezmoi.toml" > "$HOME/.config/dotfiles/state.json" || exit 1
+    "$HOME/.local/bin/dotfiles-generate" "$HOME/.config/dotfiles/state.json" ;;
+  # verify CIBLE… : comme chezmoi, code 1 si un fichier géré sous ces cibles diffère de la source
+  verify)
+    shift; t="$(mktemp -d)"; python3 "$(dirname "$0")/chezmoi-deploy.py" "$src" "$t"; rc=0
+    for p; do
+      rel="${p#"$HOME"/}"; [ -e "$t/$rel" ] || continue
+      while IFS= read -r f; do cmp -s "$t/$f" "$HOME/$f" || { rc=1; break; }; done < <(cd "$t" && find "$rel" -type f)
+    done
+    rm -rf "$t"; exit $rc ;;
+  status) [ -z "${MOCK_STATUS:-}" ] || printf '%s\n' "$MOCK_STATUS" ;;
+  # managed --include=files --path-style=absolute : les fichiers que chezmoi gère dans $HOME
+  managed) t="$(mktemp -d)"; python3 "$(dirname "$0")/chezmoi-deploy.py" "$src" "$t"
+    (cd "$t" && find . -type f) | sed "s#^\.#$HOME#" | sort; rm -rf "$t" ;;
+  *) echo "mock chezmoi: $1" >&2 ;;
+esac

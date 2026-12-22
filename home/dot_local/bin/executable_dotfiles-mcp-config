@@ -1,0 +1,11 @@
+#!/bin/bash
+# dotfiles-mcp-config — fichier de serveurs MCP de Claude Code pour la casquette du
+# dossier courant (connecteurs partagés, ADR 0004 § 3). N'affiche rien sans casquette,
+# en dossier commun ou sans connecteur : la fonction claude() n'ajoute alors aucune option.
+# Appelé par claude() (~/.config/zsh/generated/tools.zsh), qui le passe à --mcp-config.
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+c="$(casquette_here 2>/dev/null)" || exit 0
+[ -n "$c" ] && [ "$c" != commun ] || exit 0
+f="$DOTFILES_CONFIG_DIR/mcp/claude-$c.json"
+[ -f "$f" ] && printf '%s\n' "$f"
+exit 0

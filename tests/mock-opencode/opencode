@@ -1,0 +1,40 @@
+#!/bin/bash
+# Faux opencode v2. « service start|restart » réenregistre le service (nouvelle
+# empreinte du fichier d'enregistrement) ; « service stop » le retire. Chaque
+# appel est noté dans ~/.mock-opencode.log avec key=set|empty selon que la clé
+# reçue par l'environnement est présente (jamais sa valeur).
+reg="$HOME/.local/state/opencode/service.json"
+log="$HOME/.mock-opencode.log"
+key=empty; [ -n "${LITELLM_API_KEY:-}${AWS_BEARER_TOKEN_BEDROCK:-}" ] && key=set
+printf '%s\n' "${DOTFILES_AGENT:-}" > "$HOME/.mock-opencode.agent"   # marqueur d'agent reçu (#179)
+if [ "${1:-}" = service ]; then
+  case "${2:-}" in
+    start|restart)
+      mkdir -p "$(dirname "$reg")"
+      n=$(( $(cat "$HOME/.mock-opencode.n" 2>/dev/null || echo 0) + 1 ))
+      echo "$n" > "$HOME/.mock-opencode.n"
+      printf '{"pid": %s}\n' "$n" > "$reg" ;;
+    stop) rm -f "$reg" ;;
+  esac
+  echo "service ${2:-} key=$key" >> "$log"
+  exit 0
+fi
+if [ "${1:-}" = session ]; then
+  # session list --format json -n 1 · session export <id> : contenu de $MOCK_OPENCODE_EXPORT
+  case "${2:-}" in
+    list) echo '[{"id":"ses_mockabc123","title":"essai","directory":"/tmp"}]' ;;
+    export) echo "session export ${3:-}" >> "$log"; cat "${MOCK_OPENCODE_EXPORT:-/dev/null}" ;;
+  esac
+  exit 0
+fi
+# Lancement de l'interface ou de « run » : arguments, présence et empreinte de la clé (jamais
+# sa valeur), configuration en ligne reçue (OPENCODE_CONFIG_CONTENT), région Bedrock
+k="${LITELLM_API_KEY:-${AWS_BEARER_TOKEN_BEDROCK:-}}"
+echo "run $* key=$key sum=$([ -n "$k" ] && printf %s "$k" | cksum | cut -d' ' -f1) region=${AWS_REGION:-} cfg=${OPENCODE_CONFIG_CONTENT:-}" >> "$log"
+# run --format json : un événement par ligne (texte, puis fin d'étape avec coût et tokens), comme opencode
+case " $* " in
+  *" --format json "*)
+    jq -cn --arg t "${MOCK_CLAUDE_SUMMARY:-Rien à signaler}" '{type: "text", part: {type: "text", text: $t}}'
+    echo '{"type":"step_finish","part":{"type":"step-finish","reason":"tool-calls","cost":0.01,"tokens":{"input":800,"output":100,"reasoning":20,"cache":{"read":3000,"write":0}}}}'
+    echo '{"type":"step_finish","part":{"type":"step-finish","reason":"stop","cost":0.005,"tokens":{"input":200,"output":50,"reasoning":0,"cache":{"read":1000,"write":0}}}}' ;;
+esac

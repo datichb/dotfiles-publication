@@ -1,0 +1,19 @@
+#!/bin/bash
+# gpg.ssh.program des comptes qui signent leurs commits (dotfiles sign on <compte>).
+# git l'appelle comme ssh-keygen (-Y sign -n git -f CLÉ FICHIER). Pour une clé de
+# dotfiles (~/.ssh/dotfiles-sign-<compte>), la phrase de passe est lue dans le
+# trousseau dédié par dotfiles-ssh-askpass : rien à taper, rien d'écrit sur disque.
+# Les autres appels (vérification…) passent tels quels à ssh-keygen.
+key="" prev=""
+for a in "$@"; do [ "$prev" = -f ] && key="$a"; prev="$a"; done
+case "$key" in
+  "$HOME"/.ssh/dotfiles-sign-*)
+    name="${key##*/dotfiles-sign-}"; name="${name%.pub}"
+    if ! "$HOME/.local/bin/secret" get "sign-$name" >/dev/null 2>&1; then
+      echo "dotfiles : phrase de passe de la clé de signature illisible (trousseau verrouillé ? → secret unlock)" >&2
+      exit 1
+    fi
+    export SSH_ASKPASS="$HOME/.local/bin/dotfiles-ssh-askpass" SSH_ASKPASS_REQUIRE=force DOTFILES_SIGN_SECRET="sign-$name"
+    [ -n "${DISPLAY:-}" ] || export DISPLAY=dotfiles ;;
+esac
+exec "${DOTFILES_SSH_KEYGEN:-ssh-keygen}" "$@"

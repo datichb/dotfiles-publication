@@ -1,0 +1,26 @@
+#!/bin/bash
+# Faux ssh-keygen : génère, signe et décrit des clés factices. La phrase de passe
+# est demandée comme le vrai le fait avec SSH_ASKPASS_REQUIRE=force (et -N absent).
+h() { printf '%s' "$1" | cksum | cut -d' ' -f1; }
+ask() { [ "${SSH_ASKPASS_REQUIRE:-}" = force ] && [ -x "${SSH_ASKPASS:-}" ] || { echo "pas de phrase de passe" >&2; exit 1; }; "$SSH_ASKPASS" "$1"; }
+key="" comment="" mode="gen" ns="" sign=0 list=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -q) ;; -t) shift ;; -C) comment="$2"; shift ;; -f) key="$2"; shift ;; -n) ns="$2"; shift ;;
+    -Y) case "$2" in sign) sign=1 ;; *) exit 0 ;; esac; shift ;;
+    -l) list=1 ;;
+    *) file="$1" ;;
+  esac
+  shift
+done
+if [ $list = 1 ]; then printf '256 SHA256:%s %s (ED25519)\n' "$(h "$(cat "$key")")" "$(cut -d' ' -f3- "$key")"; exit 0; fi
+if [ $sign = 1 ]; then
+  priv="${key%.pub}"; p="$(ask "Enter passphrase:")" || exit 255
+  [ "$(cat "$priv")" = "PRIVATE $(h "$p")" ] || { echo "incorrect passphrase supplied to decrypt private key" >&2; exit 255; }
+  printf -- '-----BEGIN SSH SIGNATURE-----\nMOCK%s\n-----END SSH SIGNATURE-----\n' "$(h "$ns")" > "$file.sig"; exit 0
+fi
+[ -e "$key" ] && { echo "$key already exists" >&2; exit 1; }
+p1="$(ask "Enter passphrase:")" || exit 1; p2="$(ask "Enter same passphrase again:")" || exit 1
+[ -n "$p1" ] && [ "$p1" = "$p2" ] || { echo "Passphrases do not match" >&2; exit 1; }
+umask 077; printf 'PRIVATE %s' "$(h "$p1")" > "$key"
+printf 'ssh-ed25519 AAAAC3Mock%s %s\n' "$(h "$key$RANDOM")" "$comment" > "$key.pub"

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Faux claude pour la revue de fin de session : journalise l'appel (jamais la clé),
+# exécute $MOCK_CLAUDE_SCRIPT dans le dossier courant (la copie de travail), puis
+# affiche le résumé qui servira de message de commit. Hors de PATH sauf dans son parcours.
+prompt="$(cat)"
+{
+  echo "args: $*"
+  echo "cwd: $PWD"
+  echo "review-env: ${DOTFILES_BRAIN_REVIEW:-}"
+  echo "scrub: ${CLAUDE_CODE_SUBPROCESS_ENV_SCRUB:-}"
+  echo "bedrock-key-set: $([ -n "${AWS_BEARER_TOKEN_BEDROCK:-}" ] && echo yes || echo no)"
+} >> "${MOCK_CLAUDE_LOG:-/dev/null}"
+printf '%s\n' "$prompt" > "${MOCK_CLAUDE_LOG:-/dev/null}.prompt"
+[ -z "${MOCK_CLAUDE_SCRIPT:-}" ] || sh -c "$MOCK_CLAUDE_SCRIPT"
+# --output-format json : la sortie de claude -p en JSON (réponse, coût estimé, tokens)
+case " $* " in
+  *" --output-format json "*)
+    jq -cn --arg r "${MOCK_CLAUDE_SUMMARY:-Rien à signaler}" --argjson c "${MOCK_CLAUDE_COST:-0.0421}" \
+      '{type: "result", subtype: "success", result: $r, total_cost_usd: $c,
+        usage: {input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0}}' ;;
+  *) echo "${MOCK_CLAUDE_SUMMARY:-Rien à signaler}" ;;
+esac

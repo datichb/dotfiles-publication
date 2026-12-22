@@ -1,0 +1,4 @@
+#!/bin/bash
+# Faux test d'état de trousseau (DOTFILES_KC_LOCKED_CMD) : code 0 = verrouillé, 1 = ouvert.
+# Comme le faux `security` : un trousseau verrouillé a un fichier .locked-<nom> dans ~/.mock-kc.
+[ -f "$HOME/.mock-kc/.locked-$(basename "$1")" ]

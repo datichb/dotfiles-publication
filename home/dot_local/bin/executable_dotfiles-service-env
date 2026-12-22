@@ -1,0 +1,7 @@
+#!/bin/bash
+# dotfiles-service-env COMMANDE — variables à fournir à cette commande dans le dossier
+# courant : une ligne « VARIABLE<TAB>compte » chacune. Aucun jeton n'est affiché :
+# la fonction zsh générée le lit ensuite avec « secret get ».
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+[ -n "${1:-}" ] || exit 0
+service_env "$1"

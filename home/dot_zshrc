@@ -1,0 +1,142 @@
+# ~/.zshrc — géré par chezmoi. Objectif : notre config ajoute 150 ms au plus, premier prompt compris (mesure : dotfiles bench).
+# Réglages personnels non versionnés : ~/.zshrc.local
+
+# ── PATH ─────────────────────────────────────────────────────────────────────
+# Homebrew : variables posées en dur plutôt qu'un `brew shellenv` à chaque démarrage.
+if [[ -x /opt/homebrew/bin/brew ]]; then
+  export HOMEBREW_PREFIX=/opt/homebrew HOMEBREW_REPOSITORY=/opt/homebrew
+elif [[ -x /usr/local/bin/brew ]]; then
+  export HOMEBREW_PREFIX=/usr/local HOMEBREW_REPOSITORY=/usr/local/Homebrew
+fi
+typeset -U path fpath
+if [[ -n $HOMEBREW_PREFIX ]]; then
+  export HOMEBREW_CELLAR=$HOMEBREW_PREFIX/Cellar
+  path=($HOMEBREW_PREFIX/bin $HOMEBREW_PREFIX/sbin $path)
+  fpath=($HOMEBREW_PREFIX/share/zsh/site-functions $fpath)
+fi
+path=($HOME/.local/bin $path)
+export PATH
+
+# ── Cache des « init » ───────────────────────────────────────────────────────
+# Chaque outil génère son code d'init une fois ; il est régénéré seulement quand
+# le binaire change (mise à jour Homebrew). Zéro sous-processus au démarrage.
+ZCACHE=${XDG_CACHE_HOME:-$HOME/.cache}/zsh
+[[ -d $ZCACHE ]] || mkdir -p $ZCACHE
+_zcache() { # _zcache <nom> <commande…> — changer les options d’une commande = changer le nom
+  local name=$1 bin=${commands[$2]}; shift
+  [[ -n $bin ]] || return 0
+  local f=$ZCACHE/$name.zsh
+  if [[ ! -s $f || $bin -nt $f ]]; then
+    "$@" >| $f 2>/dev/null || { rm -f $f; return 0; }
+    zcompile $f   # version précompilée (.zwc), lue automatiquement par source
+  fi
+  source $f
+}
+
+# ── Options ──────────────────────────────────────────────────────────────────
+setopt extended_glob auto_cd interactive_comments no_beep
+HISTFILE=$HOME/.zsh_history HISTSIZE=50000 SAVEHIST=50000
+setopt share_history hist_ignore_all_dups hist_ignore_space hist_reduce_blanks extended_history
+
+# ── Complétion (dump recalculé au plus une fois par jour) ────────────────────
+autoload -Uz compinit
+if [[ -n $ZCACHE/zcompdump(#qN.mh-24) ]]; then compinit -C -d $ZCACHE/zcompdump
+else compinit -d $ZCACHE/zcompdump; touch $ZCACHE/zcompdump; fi   # compinit ne réécrit pas un dump inchangé : sans touch, il resterait « vieux » et chaque shell referait tout (compaudit)
+# Précompile le cache de complétion en arrière-plan (sans ralentir ce démarrage)
+[[ $ZCACHE/zcompdump.zwc -nt $ZCACHE/zcompdump ]] || { zcompile $ZCACHE/zcompdump &! }
+# Complétion de dotfiles et secret (#216) : déclarée à la main, sans attendre le recalcul du dump
+fpath=($HOME/.config/zsh/completions $fpath)
+autoload -Uz _dotfiles _secret && compdef _dotfiles dotfiles && compdef _secret secret
+zstyle ':completion:*' matcher-list 'm:{a-z}={A-Za-z}'
+zstyle ':completion:*' menu select
+
+# ── Outils ───────────────────────────────────────────────────────────────────
+# mise en mode « shims » : aucun calcul au démarrage ni à chaque prompt ; la bonne
+# version est choisie au lancement de node/yarn… (les sections [env] des mise.toml
+# ne sont pas chargées dans le shell : passer à `mise activate zsh` si besoin)
+_zcache mise-shims mise activate zsh --shims   # nom distinct : invalide l’ancien cache
+_zcache zoxide   zoxide init zsh
+_zcache fzf      fzf --zsh
+# fzf dans les 16 couleurs du terminal : son thème, ou l'habillage de dotfiles (terminal.habillage), s'applique
+export FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS:---color=16}"
+_zcache starship starship init zsh --print-full-init
+(( $+commands[starship] )) || PROMPT='%F{blue}%~%f %# '
+
+# ── Fonctions : comptes, secrets, outils IA ──────────────────────────────────
+source $HOME/.config/zsh/functions.zsh
+[[ -r $HOME/.config/zsh/generated/tools.zsh ]] && source $HOME/.config/zsh/generated/tools.zsh
+[[ -r $HOME/.config/zsh/generated/services.zsh ]] && source $HOME/.config/zsh/generated/services.zsh
+[[ -r $HOME/.config/zsh/generated/casquettes.zsh ]] && source $HOME/.config/zsh/generated/casquettes.zsh
+
+# ── Alias ────────────────────────────────────────────────────────────────────
+alias ll='ls -lAhG' g=git
+
+# ── Plugins de saisie, chargés APRÈS le premier affichage du prompt ─────────
+# Autosuggestions et coloration syntaxique ne servent qu'à la frappe : on les
+# charge dès que zle est disponible (quelques ms après le prompt), pour que le
+# terminal soit utilisable tout de suite. La coloration doit venir en dernier.
+# Copie précompilée d'un plugin dans le cache (#243, séance 1) : source lit le .zwc, sans analyser
+# le texte. Une copie par version de Homebrew (nommée d'après le chemin réel du dossier) : rien à
+# supprimer, une mise à jour du plugin donne une nouvelle copie.
+# fast-syntax-highlighting lance `uname` à chaque chargement pour reconnaître macOS : la copie lit
+# $OSTYPE à la place (aucun processus).
+_dotfiles_plugin() { # _dotfiles_plugin <dossier du plugin> <fichier principal> → REPLY (copie, ou l'original)
+  local src=$1 dst f c
+  REPLY=$src/$2
+  [[ -r $REPLY ]] || return 1
+  [[ -n $ZCACHE ]] || return 0
+  # Homebrew relie share/<plugin> au Cellar par des liens relatifs : on part du vrai dossier (celui de
+  # la version installée, qui nomme la copie) et cp -L copie les fichiers, pas les liens (#291)
+  src=${REPLY:A:h}
+  dst=$ZCACHE/plugins/${src//[^A-Za-z0-9._-]/_}
+  if [[ ! -d $dst ]]; then
+    # Copie à côté puis renommage : deux terminaux ouverts ensemble ne voient jamais une copie à moitié faite
+    command mkdir -p ${dst:h} && command cp -RL $src $dst.$$ 2>/dev/null && command mv $dst.$$ $dst 2>/dev/null || return 0
+    for f in $dst/$2 $dst/fast-highlight(N) $dst/fast-string-highlight(N); do
+      [[ $f == *.plugin.zsh ]] && { c=$(<$f); print -r -- ${c//'$(uname -a)'/'$OSTYPE'} >| $f }
+      zcompile $f 2>/dev/null
+    done
+  fi
+  [[ -r $dst/$2.zwc ]] && REPLY=$dst/$2
+  return 0
+}
+_dotfiles_load_plugins() {
+  [[ -n $HOMEBREW_PREFIX ]] || return 0
+  local share=$HOMEBREW_PREFIX/share REPLY
+  if _dotfiles_plugin $share/zsh-autosuggestions zsh-autosuggestions.zsh; then
+    source $REPLY
+    # Chargé après le 1er precmd : on démarre le plugin nous-mêmes
+    (( $+functions[_zsh_autosuggest_start] )) && _zsh_autosuggest_start
+  fi
+  if _dotfiles_plugin $share/zsh-fast-syntax-highlighting fast-syntax-highlighting.plugin.zsh; then
+    # Son dossier de travail par défaut n'est jamais créé : sans réglage, il relance mkdir à chaque chargement
+    : ${FAST_WORK_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/fsh}
+    [[ -d $FAST_WORK_DIR ]] || command mkdir -p $FAST_WORK_DIR
+    source $REPLY
+  elif [[ -r $share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+    source $share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+  fi
+}
+_dotfiles_deferred() {
+  local fd=$1
+  zle -F $fd          # rappel à usage unique
+  exec {fd}<&-
+  _dotfiles_load_plugins
+  zle && zle reset-prompt 2>/dev/null
+}
+if [[ -o interactive && -t 0 ]] && zmodload zsh/zle 2>/dev/null; then
+  # /dev/null est toujours « lisible » : zle appelle le rappel dès qu'il est inactif
+  typeset -g _dotfiles_defer_fd
+  exec {_dotfiles_defer_fd}</dev/null
+  zle -F $_dotfiles_defer_fd _dotfiles_deferred
+else
+  _dotfiles_load_plugins
+fi
+
+[[ -r $HOME/.zshrc.local ]] && source $HOME/.zshrc.local
+# Police Nerd choisie dans le terminal (DOTFILES_NERD_FONT=1 dans ~/.zshrc.local) :
+# symboles enrichis. Sinon, starship.toml et ses symboles lisibles partout (#235).
+[[ -n $DOTFILES_NERD_FONT ]] && export STARSHIP_CONFIG=$HOME/.config/starship-nerd.toml
+
+# Alerte des jetons qui expirent (une fois par jour, sans sous-processus)
+_dotfiles_expiry_check

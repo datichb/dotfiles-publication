@@ -1,0 +1,3 @@
+#!/bin/bash
+# Faux open : note chaque appel dans $HOME/.mock-open.log (n'ouvre rien)
+echo "$*" >> "$HOME/.mock-open.log"

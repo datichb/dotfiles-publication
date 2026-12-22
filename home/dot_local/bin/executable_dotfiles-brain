@@ -1,0 +1,3838 @@
+#!/usr/bin/env python3
+"""dotfiles-brain — module brain : branche un dépôt de contexte (contexte, mémoire,
+skills) sur les agents IA et le garde à jour. Voir docs/adr/0003-modules-brain-cockpit.md.
+
+Appelé par `dotfiles brain …` (et `dotfiles module add|remove brain`), qui fournit
+la config dans l'environnement : DOTFILES_BRAIN_REPO (dépôt local) et
+DOTFILES_BRAIN_REMOTE (adresse du dépôt distant ; vide = mode local, sans remote).
+Bibliothèque standard seulement,
+Python 3.9 minimum (celui des outils en ligne de commande d'Apple).
+"""
+import datetime
+import difflib
+import fcntl
+import importlib.util
+import json
+import re
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+
+
+def charger_contexte():
+    """Charge la bibliothèque de contenu partagée (contexte.py, ADR 0005 § 2) par son chemin,
+    sans toucher à sys.path. Ne lève jamais : un hook ne doit pas casser une session.
+    Renvoie (module, "") ou (None, raison)."""
+    dossiers = [os.environ.get("DOTFILES_LIB"), str(Path(__file__).resolve().parent.parent / "lib" / "dotfiles"),
+                str(HOME / ".local/lib/dotfiles")]
+    for d in dossiers:
+        f = Path(d) / "contexte.py" if d else None
+        if f and f.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("contexte", f)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod, ""
+            except Exception as e:  # noqa: BLE001
+                return None, f"{f} illisible ({type(e).__name__})"
+    return None, "contexte.py introuvable"
+
+
+_CONTEXTE, _CONTEXTE_ERREUR = charger_contexte()
+if _CONTEXTE:  # BUDGET, git, parse_front, compile_all, lint, scan_text… : voir contexte.__all__
+    globals().update({n: getattr(_CONTEXTE, n) for n in _CONTEXTE.__all__})
+
+STATE_DIR = HOME / ".local/state/dotfiles"
+STATE_FILE = STATE_DIR / "brain.json"
+CLAUDE_SETTINGS = HOME / ".claude/settings.json"
+HOOK_MARK = "dotfiles brain hook"
+PRECOMMIT_MARK = "# dotfiles brain check"
+PRECOMMIT_SH = f"""#!/bin/sh
+{PRECOMMIT_MARK} — posé par dotfiles (module brain) ; retiré par dotfiles module remove brain
+[ -x "$HOME/.local/bin/dotfiles" ] || exit 0
+exec "$HOME/.local/bin/dotfiles" brain check --staged
+"""
+SYNC_TIMEOUT = 8  # secondes : une session ne doit jamais attendre le réseau
+SYNC_EVERY = 300  # secondes : un début de session ne refait pas un pull plus récent (Claude Code et opencode)
+SYNC_STALE_DAYS = 2  # jours sans synchro réussie (trousseau verrouillé) avant d'en avertir
+OPENCODE_DIR = HOME / ".config/opencode"
+OPENCODE_PLUGIN = OPENCODE_DIR / "plugins/dotfiles-brain.js"
+# opencode charge les plugins de ~/.config/opencode/plugins/ au démarrage de son
+# service ; celui-ci synchronise le dépôt à chaque nouvelle session, y injecte la mémoire
+# chaude, compte l'usage des skills et offre /retenir. Les skills, opencode les lit déjà
+# dans ~/.claude/skills (compatibilité).
+OPENCODE_STATE = STATE_DIR / "opencode-plugin.json"
+SYNC_LOCK = STATE_DIR / "sync.lock"
+OPENCODE_PLUGIN_JS = r"""// Généré par dotfiles (module brain) — ne pas modifier : dotfiles module remove brain
+// À chaque nouvelle session : synchronise le dépôt de contexte et injecte la mémoire chaude
+// (casquette du dossier de la session) ; la ré-injecte après une compaction. Compte l'usage des
+// skills. Commande /retenir : revue de la session en cours, à la demande. Dernier état :
+// ~/.local/state/dotfiles/opencode-plugin.json (lu par dotfiles brain status).
+import { spawn } from "node:child_process"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+
+const DOTFILES = join(homedir(), ".local/bin/dotfiles")
+const STATE = join(homedir(), ".local/state/dotfiles/opencode-plugin.json")
+const KEY = "brain-memoire"
+const SYNC_EVERY = 300
+
+const pick = (o, ...keys) => {
+  for (const k of keys) if (o && o[k] != null) return o[k]
+  return undefined
+}
+
+function note(patch) {
+  try {
+    let cur = {}
+    try { cur = JSON.parse(readFileSync(STATE, "utf8")) } catch {}
+    mkdirSync(dirname(STATE), { recursive: true })
+    writeFileSync(STATE, JSON.stringify({ ...cur, ...patch }, null, 2) + "\n")
+  } catch {}
+}
+
+function run(args, { cwd, input, timeout = 30000 } = {}) {
+  return new Promise((resolve) => {
+    let out = ""
+    let p
+    try {
+      p = spawn(DOTFILES, args, { cwd, stdio: ["pipe", "pipe", "pipe"] })
+    } catch {
+      return resolve({ code: -1, out })
+    }
+    const timer = setTimeout(() => p.kill(), timeout)
+    p.stdout.on("data", (d) => { out += d })
+    p.stderr.on("data", (d) => { out += d })
+    p.on("error", () => { clearTimeout(timer); resolve({ code: -1, out }) })
+    p.on("close", (code) => { clearTimeout(timer); resolve({ code, out }) })
+    p.stdin.on("error", () => {})
+    p.stdin.end(input ?? "")
+  })
+}
+
+async function runIn(args, directory, opts) {
+  const r = await run(args, { ...opts, cwd: directory || undefined })
+  if (r.code === -1 && directory) return run(args, opts)
+  return r
+}
+
+function decode(event) {
+  const d = event?.data ?? event?.properties ?? event ?? {}
+  const s = d.session ?? d.info ?? {}
+  return {
+    sessionID: pick(d, "sessionID", "sessionId") ?? pick(s, "id"),
+    directory: pick(d, "directory") ?? pick(s, "directory") ?? s.location?.directory ?? d.location?.directory,
+    parentID: pick(d, "parentID", "parentId") ?? pick(s, "parentID"),
+    name: pick(d, "name", "skill", "skillID", "skillName") ?? pick(s, "name"),
+  }
+}
+
+async function resolveEvent(ctx, event) {
+  const e = decode(event)
+  if (e.sessionID && (!e.directory || e.parentID === undefined)) {
+    try {
+      const info = await ctx.session.get({ sessionID: e.sessionID })
+      e.directory ??= info?.location?.directory ?? info?.directory
+      e.parentID ??= info?.parentID
+    } catch {}
+  }
+  return e
+}
+
+async function inject(ctx, e, args) {
+  const r = await runIn(["brain", "hook", "session-start", ...args], e.directory, { timeout: 20000 })
+  const text = r.out.trim()
+  let injected = false
+  if (text && e.sessionID) {
+    try {
+      await ctx.session.instructions.entry.put({ sessionID: e.sessionID, key: KEY, value: text })
+      injected = true
+    } catch (err) {
+      note({ error: String(err).slice(0, 300) })
+    }
+  }
+  return { code: r.code, injected, chars: text.length }
+}
+
+async function handle(ctx, event) {
+  const type = event?.type
+  const e = await resolveEvent(ctx, event)
+  let result = {}
+  if (type === "session.created") {
+    if (e.parentID) return
+    result = await inject(ctx, e, ["--min-interval", String(SYNC_EVERY)])
+  } else if (type === "session.compaction.ended") {
+    result = await inject(ctx, e, ["--no-sync"])
+  } else if (type === "session.skill.activated") {
+    // pas documenté : gardé au cas où opencode l'émet pour un appel « /skill » (ignoré avec un avertissement s'il n'existe pas)
+    if (!e.name) return
+    const r = await runIn(["brain", "hook", "skill-used"], e.directory, { input: JSON.stringify({ cwd: e.directory, tool_input: { skill: String(e.name) } }), timeout: 10000 })
+    result = { code: r.code }
+  } else {
+    return
+  }
+  let raw = ""
+  try { raw = JSON.stringify(event).slice(0, 1500) } catch {}
+  let cur = {}
+  try { cur = JSON.parse(readFileSync(STATE, "utf8")) } catch {}
+  note({
+    last: { quand: new Date().toISOString(), type, sessionID: e.sessionID, directory: e.directory, ...result },
+    events: { ...(cur.events ?? {}), [type]: raw },
+  })
+}
+
+function tail(text, n) {
+  return text.split("\n").map((l) => l.trim()).filter(Boolean).slice(-n).join(" · ")
+}
+
+export default {
+  id: "dotfiles-brain",
+  setup(ctx) {
+    const controller = new AbortController()
+    const registrations = []
+    const seenTools = new Set()
+    const lastSkill = new Map()
+    note({ loaded: new Date().toISOString() })
+    void (async () => {
+      const types = ["session.created", "session.compaction.ended", "session.skill.activated"]
+      for await (const event of ctx.event.subscribe({ types, signal: controller.signal })) {
+        void handle(ctx, event).catch((err) => note({ error: String(err).slice(0, 300) }))
+      }
+    })().catch(() => {})
+    // opencode n'émet aucun événement « skill activée » : l'usage se compte à l'appel de l'outil `skill` (argument id)
+    void (async () => {
+      registrations.push(await ctx.tool.hook("execute.before", (event) => {
+        const tool = String(event?.tool ?? "").toLowerCase()
+        if (tool && !seenTools.has(tool)) {  // noms des outils vus : pour comprendre ce que l'agent appelle vraiment
+          seenTools.add(tool)
+          note({ outils: [...seenTools].sort() })
+        }
+        let name, via = "outil"
+        if (tool === "skill") {
+          name = event.input?.id ?? event.input?.name
+        } else if (tool === "read") {
+          // l'agent lit parfois le SKILL.md comme un fichier au lieu d'appeler l'outil skill : ça compte aussi
+          const m = String(event.input?.filePath ?? event.input?.path ?? event.input?.file_path ?? "").match(/\/([^/]+)\/SKILL\.md$/)
+          if (m) { name = m[1]; via = "lecture" }
+        }
+        if (!name) return
+        const key = String(event.sessionID ?? "") + ":" + String(name)
+        if (Date.now() - (lastSkill.get(key) ?? 0) < 10 * 60 * 1000) return  // une seule fois par session et par skill, pendant 10 minutes
+        lastSkill.set(key, Date.now())
+        void (async () => {
+          const e = await resolveEvent(ctx, event)
+          const r = await runIn(["brain", "hook", "skill-used"], e.directory, { input: JSON.stringify({ cwd: e.directory, tool_input: { skill: String(name) } }), timeout: 10000 })
+          note({ skill: { quand: new Date().toISOString(), id: String(name).slice(0, 80), via, directory: e.directory, code: r.code } })
+        })().catch((err) => note({ error: String(err).slice(0, 300) }))
+      }))
+    })().catch((err) => note({ error: "tool.hook : " + String(err).slice(0, 300) }))
+    // @skill-id dans un prompt : opencode envoie skills: [{ id }] avec le prompt (le hook ne tourne qu'une fois par prompt admis)
+    void (async () => {
+      registrations.push(await ctx.session.hook("prompt", (event) => {
+        const skills = event?.prompt?.skills
+        if (!Array.isArray(skills) || !skills.length) return
+        void (async () => {
+          const e = await resolveEvent(ctx, event)
+          let raw = ""
+          try { raw = JSON.stringify(skills).slice(0, 500) } catch {}
+          for (const s of skills) {
+            const name = typeof s === "string" ? s : (s?.id ?? s?.name)
+            if (!name) continue
+            const r = await runIn(["brain", "hook", "skill-used"], e.directory, { input: JSON.stringify({ cwd: e.directory, tool_input: { skill: String(name) } }), timeout: 10000 })
+            note({ mention: { quand: new Date().toISOString(), id: String(name).slice(0, 80), directory: e.directory, code: r.code, brut: raw } })
+          }
+        })().catch((err) => note({ error: String(err).slice(0, 300) }))
+      }))
+    })().catch((err) => note({ error: "session.hook(prompt) : " + String(err).slice(0, 300) }))
+    void (async () => {
+      registrations.push(await ctx.command.transform((editor) => {
+        editor.add({
+          name: "retenir",
+          description: "Revue de cette session : propose ce qui mérite d'entrer dans la mémoire (dépôt de contexte)",
+          execute: async ({ sessionID }) => {
+            const e = await resolveEvent(ctx, { sessionID })
+            void runIn(["brain", "review", "--opencode-session", sessionID, "--reason", "manuel"], e.directory, { timeout: 20 * 60 * 1000 })
+              .then((r) => ctx.session.synthetic({ sessionID, text: "Revue (dotfiles brain) : " + (tail(r.out, 3) || "aucune réponse") }))
+              .catch(() => {})
+          },
+        })
+      }))
+    })().catch(() => {})
+    return () => {
+      controller.abort()
+      for (const r of registrations) void r?.dispose?.().catch?.(() => {})
+    }
+  },
+}
+"""
+
+
+def color(code):
+    return code if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else ""
+
+
+G, Y, D, Z = color("\033[32m"), color("\033[33m"), color("\033[2m"), color("\033[0m")
+
+
+def ok(msg):
+    print(f"  {G}✓{Z} {msg}")
+
+
+def pl(n, s, p):
+    """« 1 fichier », « 3 fichiers » (0 et 1 au singulier, comme en français)."""
+    n = int(n)
+    return f"{n} {p if n > 1 else s}"
+
+
+def warn(msg):
+    print(f"  {Y}⚠{Z} {msg}", file=sys.stderr)
+
+
+def die(msg):
+    print(f"✗ {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def repo_path():
+    r = os.environ.get("DOTFILES_BRAIN_REPO", "")
+    if not r:
+        die("Module brain non configuré → dotfiles module add brain")
+    return Path(os.path.expanduser(r))
+
+
+def links(repo):
+    """(lien, source dans le dépôt). opencode seulement s'il est configuré."""
+    out = [(HOME / ".claude/CLAUDE.md", repo / "AGENTS.md")]
+    if (HOME / ".config/opencode").is_dir():
+        out.append((HOME / ".config/opencode/AGENTS.md", repo / "AGENTS.md"))
+    return out
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(STATE_FILE)
+
+
+# ── Liens ────────────────────────────────────────────────────────────────────
+def link_state(dest, src):
+    if not src.exists():
+        return "source absente"
+    if dest.is_symlink():
+        if os.path.realpath(dest) == os.path.realpath(src):
+            return "ok"
+        return "occupé" if dest.exists() else "cassé"
+    return "occupé" if dest.exists() else "absent"
+
+
+def backup(dest):
+    """Range un fichier existant dans .avant-brain/ à côté, sans écraser une sauvegarde."""
+    bdir = dest.parent / ".avant-brain"
+    bdir.mkdir(parents=True, exist_ok=True)
+    target = bdir / dest.name
+    if target.exists() or target.is_symlink():
+        target = bdir / f"{dest.name}.{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.move(str(dest), str(target))
+    return target
+
+
+def ensure_links(repo, take_over, quiet=False):
+    """Pose les liens absents. take_over : déplace aussi ce qui occupe la place (init)."""
+    st = load_state()
+    made = set(st.get("links", []))
+    for dest, src in links(repo):
+        s = link_state(dest, src)
+        if s == "ok":
+            made.add(str(dest))
+            continue
+        if s == "source absente":
+            if not quiet:
+                warn(f"{src.relative_to(repo)} absent du dépôt : {dest} pas encore relié")
+            continue
+        if s in ("occupé", "cassé"):
+            if not take_over:
+                if not quiet:
+                    warn(f"{dest} existe déjà et n'est pas relié au dépôt → dotfiles brain init")
+                continue
+            if s == "cassé":
+                dest.unlink()
+            else:
+                saved = backup(dest)
+                if not quiet:
+                    ok(f"{dest.name} existant gardé dans {saved}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.symlink_to(src)
+        made.add(str(dest))
+        if not quiet:
+            ok(f"{dest} → {src}")
+    st["links"] = sorted(made)
+    save_state(st)
+    apply_skills(repo, quiet=quiet)
+
+# ── Skills par portée : liens gérés, vue calculée (ADR 0009) ─────────────────
+SKILLS_MANIFEST = STATE_DIR / "skills-manifest.json"
+EXCLUDE_BEGIN = "# >>> dotfiles brain skills (géré, ne pas modifier)"
+EXCLUDE_END = "# <<< dotfiles brain skills"
+
+
+def load_manifest():
+    try:
+        data = json.loads(SKILLS_MANIFEST.read_text())
+        return data if isinstance(data.get("links"), dict) else {"links": {}}
+    except (OSError, ValueError, AttributeError):
+        return {"links": {}}
+
+
+def save_manifest(man):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SKILLS_MANIFEST.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(man, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(SKILLS_MANIFEST)
+
+
+def git_root_of(cwd):
+    r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def exclude_file(root):
+    r = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-path", "info/exclude"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    f = Path(r.stdout.strip())
+    return f if f.is_absolute() else root / f
+
+
+def write_exclude(root, names):
+    """Réécrit notre bloc de .git/info/exclude : un chemin par lien posé, jamais le dossier entier."""
+    f = exclude_file(root)
+    if f is None:
+        return
+    text = f.read_text() if f.exists() else ""
+    if EXCLUDE_BEGIN in text and EXCLUDE_END in text:
+        head, rest = text.split(EXCLUDE_BEGIN, 1)
+        text = head.rstrip("\n") + ("\n" if head.strip() else "") + rest.split(EXCLUDE_END, 1)[1].lstrip("\n")
+    text = text.rstrip("\n")
+    if names:
+        block = "\n".join([EXCLUDE_BEGIN] + [f"/.claude/skills/{n}" for n in sorted(names)] + [EXCLUDE_END])
+        text = (text + "\n" if text else "") + block
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text + "\n" if text else "")
+
+
+def managed_names(man, root):
+    """Noms des liens posés dans ce dépôt et ses worktrees : ils partagent un seul info/exclude,
+    le bloc doit donc les couvrir tous (sinon l'un efface les exclusions de l'autre)."""
+    target = exclude_file(root)
+    if target is None:
+        return []
+    target, names, seen = os.path.realpath(target), set(), {}
+    for p in man["links"]:
+        link = Path(p)
+        if link.parent.name != "skills" or link.parent.parent.name != ".claude":
+            continue
+        r = link.parent.parent.parent
+        if r == HOME or not r.is_dir():
+            continue
+        if r not in seen:
+            f = exclude_file(r)
+            seen[r] = os.path.realpath(f) if f else None
+        if seen[r] == target:
+            names.add(link.name)
+    return sorted(names)
+
+
+def tracked_under(root, link):
+    r = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--", str(link.relative_to(root))], capture_output=True, text=True)
+    return bool(r.stdout.strip())
+
+
+def project_name_of(top):
+    """Nom du projet d'un dépôt git : celui du dossier du dépôt principal, donc aussi pour un worktree
+    (dont le dossier porte un autre nom). Sans dépôt principal lisible : le nom du dossier lui-même."""
+    r = subprocess.run(["git", "-C", str(top), "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    common = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+    if common is not None:
+        common = common if common.is_absolute() else Path(top) / common
+        if common.name == ".git":
+            return common.resolve().parent.name
+    return Path(top).name
+
+
+def project_skill_dirs(repo, proj):
+    base = repo / "projets" / proj / "skills"
+    return sorted(d for d in base.iterdir() if (d / "SKILL.md").is_file()) if proj and base.is_dir() else []
+
+
+def apply_skills(repo, cwd=None, quiet=True):
+    """Pose les liens des skills effectives de ce dossier (commun partout ; casquette et projet dans le
+    dépôt courant). Additif : seules les entrées du manifeste sont touchées, tout le reste est laissé et signalé."""
+    if not _CONTEXTE or not (repo / "skills").is_dir():
+        return []
+    notes, man = [], load_manifest()
+    own = man["links"]
+    inside = lambda p: os.path.realpath(p).startswith(os.path.realpath(repo) + os.sep)  # noqa: E731
+    entries = _CONTEXTE.skill_entries(repo)
+    desired = {}
+    gdir = HOME / ".claude/skills"
+    if gdir.is_symlink() and inside(gdir):
+        gdir.unlink()    # ancien lien vers le dépôt : devient un vrai dossier
+    if gdir.is_symlink():
+        notes.append(f"{gdir} est un lien qui ne vient pas de brain : skills communes non posées")
+    else:
+        gdir.mkdir(parents=True, exist_ok=True)
+        for e in entries:
+            if e["portee"] == "commun":
+                desired[gdir / e["name"]] = repo / e["dir"]
+    cwd = Path(cwd or os.getcwd())
+    root = git_root_of(cwd)
+    if root and not (os.path.realpath(root) == os.path.realpath(repo)):
+        rdir = root / ".claude/skills"
+        if rdir.is_symlink():
+            notes.append(f"{rdir} est un lien : skills de casquette et de projet non posées")
+        else:
+            here = os.environ.get("DOTFILES_CASQUETTE_HERE", "")
+            scoped = {}
+            if here and here != "commun":
+                scoped.update({e["name"]: repo / e["dir"] for e in entries if e["portee"] == here})
+            scoped.update({d.name: d for d in project_skill_dirs(repo, project_name_of(root))})   # le projet l'emporte
+            for name, target in scoped.items():
+                desired[rdir / name] = target
+    else:
+        root = None
+    for link, target in desired.items():
+        key = str(link)
+        if root and str(link).startswith(str(root) + os.sep) and tracked_under(root, link):
+            if link.is_symlink() and key in own:
+                link.unlink()
+                own.pop(key, None)
+            else:
+                own.pop(key, None)    # ce chemin n'est plus à nous (par exemple après un git pull)
+                notes.append(f"{link} : skill versionnée du projet, la version du dépôt de contexte est ignorée")
+            continue    # une skill versionnée du projet : jamais recouverte
+        if link.is_symlink():
+            if os.path.realpath(link) == os.path.realpath(target):
+                own[key] = str(target)
+                continue
+            if key not in own and link.exists():
+                notes.append(f"{link} : lien qui n'est pas à brain, laissé tel quel")
+                continue
+            link.unlink()    # le nôtre, ou un lien cassé (dépôt déplacé) qui ne sert à personne
+        elif link.exists():
+            notes.append(f"{link} : skill non gérée de même nom, la version du dépôt de contexte est ignorée")
+            continue
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        own[key] = str(target)
+    for key in list(own):
+        link = Path(key)
+        stale = key not in {str(k) for k in desired}
+        mine = (str(link).startswith(str(gdir) + os.sep) or (root is not None and str(link).startswith(str(root / ".claude/skills") + os.sep))
+                or (link.is_symlink() and not link.exists()))
+        if stale and mine:
+            if link.is_symlink():
+                link.unlink()
+            own.pop(key, None)
+        elif not link.is_symlink() and not link.exists():
+            own.pop(key, None)
+    save_manifest(man)
+    if root:
+        write_exclude(root, managed_names(man, root))
+    if not quiet:
+        for n in notes:
+            warn(n)
+        ok(f"Skills : {pl(len([k for k in own if Path(k).is_symlink()]), 'lien géré', 'liens gérés')}")
+    return notes
+
+
+def clean_skills(repo, quiet=False):
+    """Retire tous les liens posés par apply (et leurs exclusions) ; le reste n'est pas touché."""
+    man = load_manifest()
+    roots = set()
+    for key in list(man["links"]):
+        link = Path(key)
+        if link.is_symlink() and inside_repo(link, repo):
+            link.unlink()
+        parent = link.parent
+        if parent.name == "skills" and parent.parent.name == ".claude" and parent.parent.parent != HOME:
+            roots.add(parent.parent.parent)
+    for root in roots:
+        if root.is_dir():
+            write_exclude(root, [])
+    save_manifest({"links": {}})
+    if not quiet:
+        ok("Liens de skills retirés")
+
+
+def inside_repo(path, repo):
+    return os.path.realpath(path).startswith(os.path.realpath(repo) + os.sep)
+
+
+def remove_links(repo):
+    clean_skills(repo, quiet=True)
+    st = load_state()
+    for d in st.get("links", []):
+        dest = Path(d)
+        if dest.is_symlink() and os.path.realpath(dest).startswith(os.path.realpath(repo) + os.sep):
+            dest.unlink()
+            ok(f"Lien retiré : {dest}")
+    st["links"] = []
+    save_state(st)
+
+
+# ── Hook de démarrage de session (Claude Code) ───────────────────────────────
+def read_settings():
+    if not CLAUDE_SETTINGS.exists():
+        return {}
+    try:
+        return json.loads(CLAUDE_SETTINGS.read_text())
+    except ValueError:
+        die(f"{CLAUDE_SETTINGS} n'est pas du JSON valide : laissé tel quel")
+
+
+def write_settings(data):
+    CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(CLAUDE_SETTINGS) + ".brain-tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(CLAUDE_SETTINGS)
+
+
+def is_our_entry(entry):
+    return any(HOOK_MARK in (h.get("command") or "") for h in entry.get("hooks", []))
+
+
+# (événement Claude Code, filtre, argument du hook, délai en secondes)
+# La revue est à la demande (dotfiles brain review) : plus de hook de fin de session ni d'avant compaction.
+# Début de session : un pull au plus toutes les 5 minutes (démarrage, reprise, /clear) ;
+# après une compaction, la mémoire est réinjectée sans pull.
+HOOKS = [("SessionStart", "startup|resume|clear", f"session-start --min-interval {SYNC_EVERY}", SYNC_TIMEOUT + 2),
+         ("SessionStart", "compact", "session-start --no-sync", 5),
+         ("PostToolUse", "Skill", "skill-used", 5)]
+LEGACY_HOOKS = ("SessionEnd", "PreCompact")   # posés par les versions précédentes : retirés
+
+
+def hook_command(arg):
+    return f"~/.local/bin/dotfiles brain hook {arg}"
+
+
+def hooks_present(events):
+    try:
+        data = json.loads(CLAUDE_SETTINGS.read_text())
+    except (OSError, ValueError):
+        return False
+    return all(any(is_our_entry(e) for e in data.get("hooks", {}).get(ev, [])) for ev in events)
+
+
+def hook_present():
+    return hooks_present(["SessionStart"])
+
+
+def review_hooks_present():
+    return hooks_present([h[0] for h in HOOKS if h[0] != "SessionStart"])
+
+
+def drop_legacy_hooks(data):
+    """Retire nos anciens hooks de revue automatique. True si quelque chose a changé."""
+    hooks, changed = data.get("hooks", {}), False
+    for ev in LEGACY_HOOKS:
+        before = hooks.get(ev, [])
+        after = [e for e in before if not is_our_entry(e)]
+        if len(after) != len(before):
+            changed = True
+            if after:
+                hooks[ev] = after
+            else:
+                hooks.pop(ev, None)
+    return changed
+
+
+def hook_entry(matcher, arg, timeout):
+    entry = {"hooks": [{"type": "command", "command": hook_command(arg), "timeout": timeout}]}
+    if matcher:
+        entry["matcher"] = matcher
+    return entry
+
+
+def install_hook():
+    """Pose nos hooks ; remplace ceux d'une version précédente (filtre, options ou délai
+    différents) sans toucher aux hooks des autres outils."""
+    data = read_settings()
+    added = []
+    if drop_legacy_hooks(data):
+        added.append("legacy")
+    hooks = data.setdefault("hooks", {})
+    for ev in dict.fromkeys(h[0] for h in HOOKS):
+        wanted = [hook_entry(m, a, t) for e, m, a, t in HOOKS if e == ev]
+        entries = hooks.get(ev, [])
+        if [e for e in entries if is_our_entry(e)] == wanted:
+            continue
+        hooks[ev] = [e for e in entries if not is_our_entry(e)] + wanted
+        added.append(ev)
+    if added:
+        write_settings(data)
+        ok("Claude Code : synchronisation au début de session, usage des skills (la revue se lance à la demande)")
+
+
+def remove_hook():
+    if not CLAUDE_SETTINGS.exists():
+        return
+    data = read_settings()
+    hooks = data.get("hooks", {})
+    changed = drop_legacy_hooks(data)
+    for ev, _, _, _ in HOOKS:
+        before = hooks.get(ev, [])
+        after = [e for e in before if not is_our_entry(e)]
+        if len(after) == len(before):
+            continue
+        changed = True
+        if after:
+            hooks[ev] = after
+        else:
+            hooks.pop(ev, None)
+    if not changed:
+        return
+    if not hooks:
+        data.pop("hooks", None)
+    write_settings(data)
+    ok("Hooks de session retirés")
+
+
+def install_opencode_plugin():
+    """Pose le plugin d'opencode ; vrai s'il a été (ré)écrit."""
+    if not OPENCODE_DIR.is_dir():
+        return False
+    if OPENCODE_PLUGIN.exists() and OPENCODE_PLUGIN.read_text() == OPENCODE_PLUGIN_JS:
+        return False
+    OPENCODE_PLUGIN.parent.mkdir(parents=True, exist_ok=True)
+    OPENCODE_PLUGIN.write_text(OPENCODE_PLUGIN_JS)
+    ok("opencode synchronise le dépôt à chaque nouvelle session (plugin posé ; relance opencode pour le charger)")
+    return True
+
+
+def opencode_plugin_perime():
+    """Vrai si le plugin posé n'est pas celui de cette version de dotfiles ; None s'il n'y en a pas."""
+    try:
+        return OPENCODE_PLUGIN.read_text() != OPENCODE_PLUGIN_JS
+    except OSError:
+        return None
+
+
+def opencode_plugin_pose():
+    """Quand le fichier du plugin a été écrit pour la dernière fois ; None s'il n'y en a pas."""
+    try:
+        return datetime.datetime.fromtimestamp(OPENCODE_PLUGIN.stat().st_mtime).astimezone().isoformat(timespec="seconds")
+    except OSError:
+        return None
+
+
+def parse_iso(text):
+    """Date ISO (avec ou sans fuseau, « Z » compris) → date avec fuseau ; None si illisible."""
+    try:
+        d = datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.astimezone()
+
+
+def heure_locale(text):
+    """Date ISO (le plugin écrit en UTC) → « AAAA-MM-JJ HH:MM:SS » à l'heure de ce Mac ; « ? » si illisible."""
+    d = parse_iso(text)
+    return d.astimezone().strftime("%Y-%m-%d %H:%M:%S") if d else "?"
+
+
+def remove_opencode_plugin():
+    if OPENCODE_PLUGIN.exists():
+        OPENCODE_PLUGIN.unlink()
+        ok("Plugin opencode retiré")
+
+
+# ── Synchronisation ──────────────────────────────────────────────────────────
+def has_remote(repo):
+    """Vrai si le dépôt a un remote. Faux aussi sans dépôt git : on ne confond pas « local » et « absent »."""
+    return (repo / ".git").exists() and bool(git(repo, "remote").stdout.strip())
+
+
+def is_local(repo):
+    return (repo / ".git").exists() and not has_remote(repo)
+
+
+def sync_lock(wait):
+    """Verrou de fichier : un seul pull à la fois (plusieurs sessions peuvent démarrer ensemble).
+    Attend au plus `wait` secondes. Renvoie le fichier verrouillé, ou None."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fh = SYNC_LOCK.open("a")
+    end = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.time() >= end:
+                fh.close()
+                return None
+            time.sleep(0.2)
+
+
+def pull_ff(repo, budget):
+    """git pull --ff-only ; s'il échoue (FETCH_HEAD abîmé par un pull concurrent, « Cannot
+    fast-forward to multiple branches »), fetch puis fusion explicite de l'amont."""
+    t0 = time.time()
+    r = git(repo, "pull", "--ff-only", "--quiet", timeout=budget)
+    if r.returncode == 0:
+        return r
+    left = max(2, budget - (time.time() - t0))
+    f = git(repo, "fetch", "--quiet", timeout=left)
+    if f.returncode != 0:
+        return f
+    return git(repo, "merge", "--ff-only", "--quiet", "@{upstream}", timeout=left)
+
+
+def sync(repo, quiet=False, min_interval=0):
+    """Récupère le dépôt (avance rapide), borné dans le temps. Renvoie (réussi, message).
+    Mode local (aucun remote) : rien à récupérer, jamais une erreur. Un autre pull en cours,
+    ou un dernier réussi depuis moins de min_interval secondes : rien à refaire."""
+    if is_local(repo):
+        ensure_links(repo, take_over=False, quiet=quiet)
+        return True, ""
+
+    def recent():
+        st = load_state()
+        return bool(min_interval) and st.get("last_sync_ok") and time.time() - st.get("last_sync_ts", 0) < min_interval
+
+    if recent():
+        return True, ""
+    lock = sync_lock(SYNC_TIMEOUT)
+    if lock is None:
+        return True, ""
+    try:
+        if recent():
+            return True, ""
+        st = load_state()
+        try:
+            r = pull_ff(repo, SYNC_TIMEOUT)
+            good, msg = r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1]
+        except subprocess.TimeoutExpired:
+            good, msg = False, "délai dépassé (hors ligne ?)"
+        st = load_state()
+        st["last_sync"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        st["last_sync_ts"] = int(time.time())
+        st["last_sync_ok"] = good
+        st["last_sync_error"] = "" if good else msg
+        if good:
+            st["last_sync_ok_ts"] = int(time.time())
+        save_state(st)
+    finally:
+        lock.close()
+    if good:
+        ensure_links(repo, take_over=False, quiet=quiet)
+    return good, msg
+
+
+# ── Modèle de départ (dépôt vide) ────────────────────────────────────────────
+TEMPLATE_DIR = "brain-template"
+GITIGNORE = "# Généré sur chaque machine (dotfiles brain compile) : jamais versionné\n.compile/\n.DS_Store\n"
+LOCAL_IDENTITY = ("Dotfiles brain", "brain@localhost")
+
+
+def find_template():
+    """Dossier du modèle de départ, livré avec dotfiles (~/.local/lib/dotfiles/brain-template)."""
+    dossiers = [os.environ.get("DOTFILES_LIB"), str(Path(__file__).resolve().parent.parent / "lib" / "dotfiles"),
+                str(HOME / ".local/lib/dotfiles")]
+    for d in dossiers:
+        t = Path(d) / TEMPLATE_DIR if d else None
+        if t and t.is_dir():
+            return t
+    die("Modèle de départ introuvable → dotfiles update")
+
+
+def repo_is_empty(repo):
+    return not any(p.name != ".git" for p in repo.iterdir())
+
+
+def ask_casquette(default="perso"):
+    """Nom de la première casquette : variable d'environnement, sinon question (si on peut en poser une)."""
+    given = os.environ.get("DOTFILES_BRAIN_CASQUETTE", "")
+    interactive = sys.stdin.isatty()
+    while True:
+        name = given
+        if not name and interactive:
+            try:
+                name = input(f"  Nom de ta première casquette (un rôle : pro, perso…) [{default}] : ").strip()
+            except EOFError:
+                name = ""
+        name = name or default
+        if name != "commun" and CASQ_NAME_RE.match(name):
+            return name
+        if not interactive or given:
+            die(f"Nom de casquette invalide : {name} (minuscules, chiffres et tirets ; « commun » est réservé)")
+        warn(f"Nom invalide : {name}")
+
+
+def ensure_identity(repo):
+    """git refuse de commiter hors d'un dossier de compte (useConfigOnly) : le dépôt local reçoit
+    sa propre identité. Elle est retirée quand le dépôt rejoint le dossier d'un compte."""
+    if git(repo, "config", "user.email").stdout.strip():
+        return
+    name, email = LOCAL_IDENTITY
+    git(repo, "config", "--local", "user.name", name)
+    git(repo, "config", "--local", "user.email", email)
+    git(repo, "config", "--local", "dotfiles.localidentity", "true")
+
+
+VAULT_SUBDIRS = ("projets", "areas", "journal", "ressources")  # <casquette>/… : voir conventions.md
+
+
+def scaffold(repo, casquette=None):
+    """Pose ce qui manque du modèle (jamais d'écrasement). Renvoie les chemins créés."""
+    tpl = find_template()
+    made = []
+    have = {e["name"] for e in _CONTEXTE.skill_entries(repo)} if _CONTEXTE else set()
+    for src in sorted(p for p in tpl.rglob("*") if p.is_file()):
+        rel = src.relative_to(tpl)
+        dest = repo / rel
+        if dest.exists():
+            continue
+        if rel.parts[:2] == ("skills", "commun") and len(rel.parts) > 2 and rel.parts[2] in have:
+            continue  # déjà là, dans une autre portée ou à l'ancien rangement
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        made.append(str(rel))
+    if not (repo / ".gitignore").exists():
+        (repo / ".gitignore").write_text(GITIGNORE)
+        made.append(".gitignore")
+    cf = Casquettes(repo / CASQ_FILE)
+    if not (repo / CASQ_FILE).exists():
+        cf.add(casquette or ask_casquette())
+        cf.save()
+        made.append(CASQ_FILE)
+    names = ["commun"] + [n for n in cf.names() if n != "commun"]
+    vault = [f"{n}/{sub}" for n in names for sub in VAULT_SUBDIRS]
+    for d in [f"memoire/{n}" for n in names] + ["inbox", "projets"] + vault:
+        dd = repo / d
+        if not dd.is_dir():
+            dd.mkdir(parents=True, exist_ok=True)
+        if not any(dd.iterdir()):
+            (dd / ".gitkeep").write_text("")
+            made.append(f"{d}/.gitkeep")
+    return made
+
+
+def commit_paths(repo, message, paths=None, add=True):
+    """Commit direct (c'est l'utilisateur qui agit), puis push s'il y a un remote. (réussi, message).
+    add=False : le changement est déjà dans l'index (git mv, git rm), rien d'autre n'est ajouté."""
+    ensure_identity(repo)
+    r = git(repo, "add", "-A", *(["--", *paths] if paths else [])) if add else subprocess.CompletedProcess([], 0)
+    if r.returncode == 0:
+        r = git(repo, "commit", "--quiet", "-m", message)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout).strip()
+    if not has_remote(repo):
+        return True, "local"
+    try:
+        r = git(repo, "push", "--quiet", "-u", "origin", "HEAD", timeout=SYNC_TIMEOUT * 4)
+        return True, "poussé" if r.returncode == 0 else "non poussé"
+    except subprocess.TimeoutExpired:
+        return True, "non poussé"
+
+
+# ── Commandes ────────────────────────────────────────────────────────────────
+def cmd_init():
+    repo = repo_path()
+    remote = os.environ.get("DOTFILES_BRAIN_REMOTE", "")
+    if (repo / ".git").exists():
+        ok(f"Dépôt de contexte déjà présent : {repo}")
+    else:
+        if repo.exists() and any(repo.iterdir()):
+            die(f"{repo} existe et n'est pas un dépôt git : choisis un autre dossier")
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        if remote:
+            r = subprocess.run(["git", "clone", "--quiet", remote, str(repo)], capture_output=True, text=True,
+                               env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+            if r.returncode != 0:
+                die(f"Clone impossible ({remote}) : {r.stderr.strip()}")
+            ok(f"Dépôt de contexte cloné dans {repo}")
+        else:
+            repo.mkdir(exist_ok=True)
+            if git(repo, "init", "--quiet").returncode != 0:
+                die(f"git init impossible dans {repo}")
+            git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
+            ok(f"Dépôt de contexte local créé dans {repo} (dotfiles brain remote <adresse> pour le sauvegarder et le partager)")
+    if repo_is_empty(repo):
+        made = scaffold(repo)
+        done, how = commit_paths(repo, "Modèle de départ (dotfiles brain)")
+        if not done:
+            warn(f"Modèle posé ({len(made)} fichiers), mais premier commit impossible : {how}")
+        else:
+            ok(f"Modèle de départ posé et commité ({len(made)} fichiers)")
+            if how == "non poussé":
+                warn("Pas encore poussé → dotfiles brain sync")
+    ensure_links(repo, take_over=True)
+    install_hook()
+    install_opencode_plugin()
+    install_precommit(repo)
+    st = load_state()
+    if not is_local(repo):
+        st.setdefault("last_sync", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        st.setdefault("last_sync_ok", True)
+    save_state(st)
+
+
+def cmd_uninstall():
+    repo = repo_path()
+    remove_links(repo)
+    remove_hook()
+    remove_opencode_plugin()
+    remove_precommit(repo)
+    ok(f"Module brain retiré (le clone reste dans {repo})")
+
+
+
+
+def cmd_refresh():
+    """Remet à niveau ce que le module pose hors du dépôt (liens, hooks, plugin opencode) :
+    appelé par dotfiles update. Silencieux quand tout est déjà à jour ; ne clone rien."""
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        return
+    ensure_links(repo, take_over=False, quiet=True)
+    install_hook()
+    install_opencode_plugin()
+
+
+def cmd_sync():
+    repo = repo_path()
+    if is_local(repo):
+        sync(repo)
+        ok("Mode local : rien à synchroniser (dotfiles brain remote <adresse> pour passer en distant)")
+        return
+    good, msg = sync(repo)
+    if good:
+        # Commits restés en local (casquettes modifiées hors ligne) : on les pousse
+        r = git(repo, "rev-list", "--count", "@{upstream}..HEAD")
+        if r.returncode == 0 and r.stdout.strip() not in ("", "0"):
+            try:
+                pushed = git(repo, "push", "--quiet", timeout=SYNC_TIMEOUT * 2).returncode == 0
+            except subprocess.TimeoutExpired:
+                pushed = False
+            if pushed:
+                ok(f"{pl(r.stdout.strip(), 'commit local poussé', 'commits locaux poussés')}")
+            else:
+                warn("Commits locaux pas encore poussés")
+        ok("Dépôt de contexte à jour")
+    else:
+        die(f"Synchronisation impossible : {msg}")
+
+
+def read_hook_input():
+    """JSON passé par Claude Code sur l'entrée standard ({} si rien ou illisible)."""
+    try:
+        if sys.stdin.isatty():
+            return {}
+        return json.loads(sys.stdin.read() or "{}")
+    except (OSError, ValueError):
+        return {}
+
+
+def hook_options(args):
+    """--min-interval N : pas de pull si le dernier a moins de N secondes ; --no-sync : pas de pull du tout."""
+    opts, it = {"min_interval": 0, "sync": True}, iter(args)
+    for a in it:
+        if a == "--min-interval":
+            try:
+                opts["min_interval"] = int(next(it, "0"))
+            except ValueError:
+                pass
+        elif a == "--no-sync":
+            opts["sync"] = False
+    return opts
+
+
+def cmd_hook(which, args=()):
+    """Appelé par l'agent : ne bloque jamais, n'échoue jamais. Ce qui est écrit
+    sur la sortie est ajouté au contexte de la session (début de session) : la
+    mémoire chaude de la casquette du dossier, et une note si quelque chose cloche."""
+    if os.environ.get("DOTFILES_BRAIN_REVIEW"):
+        return  # session lancée par la revue elle-même : jamais de revue de la revue
+    if _CONTEXTE_ERREUR:
+        return  # bibliothèque absente (installation incomplète) : un hook ne dit rien et n'échoue pas
+    try:
+        if which == "session-start":
+            hook_session_start(hook_options(args))
+        elif which in ("session-end", "pre-compact"):
+            hook_review(which, read_hook_input())
+        elif which == "skill-used":
+            hook_skill_used(read_hook_input())
+    except Exception:  # noqa: BLE001 — un hook ne doit jamais casser la session
+        pass
+
+
+def account_locked():
+    """Vrai si le trousseau du compte du dépôt de contexte est verrouillé : le pull ferait alors
+    apparaître une invite macOS (parfois dans le projet d'une autre casquette)."""
+    acct = os.environ.get("DOTFILES_BRAIN_ACCOUNT", "")
+    if not acct:
+        return False
+    try:
+        return subprocess.run([str(HOME / ".local/bin/secret"), "locked", acct], capture_output=True,
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def base_branch(repo):
+    """La branche que les agents lisent et où l'utilisateur commite : celle de l'amont, sinon main (jamais « la branche courante »)."""
+    ref = git_out(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if "/" in ref:
+        return ref.split("/", 1)[1]
+    return "main" if git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/main").returncode == 0 else (git_out(repo, "symbolic-ref", "--short", "HEAD") or "main")
+
+
+def off_base(repo):
+    """(branche courante, branche de base) quand le dépôt de contexte est sur autre chose que la base, sinon None. HEAD détaché compte."""
+    cur, base = git_out(repo, "symbolic-ref", "--short", "HEAD"), base_branch(repo)
+    return (cur or "HEAD détaché", base) if cur != base else None
+
+
+def leave_merged_branch(repo):
+    """Une branche d'agent (ingest/…) posée dans le clone y reste après sa fusion : les agents liraient un contexte périmé et les
+    commits iraient dessus. Repasse sur la base seulement quand c'est sans risque (rien de non commité, la branche est fusionnée ou
+    supprimée en amont) ; sinon une note. Les branches d'agent se préparent dans un worktree, pas ici."""
+    where = off_base(repo)
+    if not where or not has_remote(repo):
+        return
+    cur, base = where
+    git(repo, "fetch", "--quiet", "--prune", "origin", timeout=SYNC_TIMEOUT)
+    dirty = bool(git_out(repo, "status", "--porcelain", "--untracked-files=no"))
+    gone = cur != "HEAD détaché" and git_out(repo, "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{cur}") == "[gone]"
+    merged = git(repo, "merge-base", "--is-ancestor", "HEAD", f"origin/{base}").returncode == 0
+    if (gone or merged) and not dirty and git(repo, "checkout", "--quiet", base).returncode == 0:
+        print(f"Note : le dépôt de contexte était sur « {cur} », déjà fusionnée : retour sur {base}.")
+        return
+    print(f"Note : le dépôt de contexte est sur « {cur} » et pas sur {base} : les agents y lisent un contexte qui n'est pas celui de {base}, et les commandes skills y commitent"
+          + (" (modifications non commitées : rien n'a été touché)" if dirty else "") + f" → git -C {repo} checkout {base}. Une branche d'agent se prépare dans un worktree (git worktree add), jamais dans ce dossier.")
+
+
+def require_base(repo, args):
+    """Les commandes qui commitent vont sur la base : sur une autre branche (ingest/… oubliée), refus, sauf --sur-cette-branche."""
+    where = off_base(repo)
+    if where and "--sur-cette-branche" not in args:
+        die(f"Le dépôt de contexte est sur « {where[0]} » et pas sur {where[1]} : ce commit irait sur la mauvaise branche. Repasse dessus (git -C {repo} checkout {where[1]}) ou ajoute --sur-cette-branche si c'est voulu.")
+
+
+def hook_session_start(opts=None):
+    opts = opts or hook_options(())
+    repo = repo_path()
+    if opts["sync"]:
+        leave_merged_branch(repo)
+        if has_remote(repo) and account_locked():
+            st = load_state()
+            last = st.get("last_sync_ok_ts") or (st.get("last_sync_ts") if st.get("last_sync_ok") else 0)
+            if last and time.time() - last >= SYNC_STALE_DAYS * 86400:
+                print(f"Note : le dépôt de contexte n'a pas été synchronisé depuis plus de {SYNC_STALE_DAYS} jours (trousseau du compte verrouillé) → secret unlock, puis dotfiles brain sync.")
+        else:
+            good, msg = sync(repo, quiet=True, min_interval=opts["min_interval"])
+            if not good:
+                print(f"Note : le dépôt de contexte n'a pas pu être synchronisé ({msg}) ; il peut être en retard.")
+    apply_skills(repo)
+    here = os.environ.get("DOTFILES_CASQUETTE_HERE", "") or "commun"
+    report = compile_all(repo)
+    r = report["casquettes"].get(here) or report["casquettes"].get("commun")
+    if r and r["problems"]:
+        print(f"Note : la mémoire chaude n'a pas été chargée ({r['problems'][0]}) → dotfiles brain lint")
+    elif r and r["facts"]:
+        print((repo / COMPILE_DIR / r["name"] / "MEMOIRE.md").read_text())
+    if r and not r["problems"]:
+        if r["indexed"]:
+            print(f"Dépôt de contexte : {repo} · index de la mémoire : {COMPILE_DIR}/{r['name']}/INDEX.md")
+        if r["warning"]:
+            print(f"Note : la mémoire chaude est à {round(100 * r['total'] / BUDGET)} % du budget → consolider (skill lint).")
+    if not opts["sync"]:
+        return   # ré-injection après une compaction : ni alerte déjà donnée, ni curateur
+    st = load_state()
+    alert = st.get("review", {}).pop("alert", "")
+    if alert:
+        print(f"Note : la dernière revue de session a été bloquée ({alert}).")
+        save_state(st)
+    proj = current_project(repo)
+    if proj and print_fiche(repo, here, proj):
+        pass
+    elif proj and not has_fiche(repo, proj):
+        print(f"Note : le projet « {proj} » n'a pas de fiche dans le dépôt de contexte → propose à {owner_name()} d'en créer une et demande-lui sous quel nom (par défaut « {proj} »), puis range-la avec la skill ingest (champ depots: pour relier ce dépôt à une fiche existante).")
+    if proj:
+        root = git_root_of(Path.cwd())
+        if root:
+            _CONTEXTE.remember_project(proj, root)
+        late = [(e, dr) for e in skill_sources(repo) for dr in [drift_of(repo, e)] if dr and dr["projet"] == proj and dr["etat"] in ("projet_modifie", "conflit")]
+        if late:
+            print(f"Note : {pl(len(late), 'skill', 'skills')} de ce projet {'a' if len(late) == 1 else 'ont'} changé depuis leur copie ({', '.join(e['name'] for e, _ in late[:5])}) → dotfiles brain skills sync <nom> (la copie du dépôt de contexte est en retard).")
+    new = [c for c in unmanaged_skills(repo, Path.cwd()) if c["kind"] == "projet" and not c["suivie"]] if proj else []
+    if new and proj not in st.get("adopt_signale", []):
+        print(f"Note : ce projet apporte {pl(len(new), 'skill', 'skills')} que dotfiles ne suit pas encore ({', '.join(c['name'] for c in new[:5])}) → dotfiles brain skills adopt (copie sans rien déplacer ; une fois suivies, elles sont signalées si elles ne servent plus, jamais rangées).")
+        st["adopt_signale"] = (st.get("adopt_signale", []) + [proj])[-50:]
+        save_state(st)
+    if "lint_last" not in st:
+        st["lint_last"] = time.time()   # départ du compteur : pas de rappel le premier jour
+        save_state(st)
+    elif time.time() - st["lint_last"] >= LINT_EVERY * 86400:
+        print(f"Note : le ménage du dépôt de contexte date de plus de {LINT_EVERY} jours → skill lint.")
+    if curate_due(st):
+        spawn_background(["curate", "--quiet"])
+
+
+def print_fiche(repo, casquette, proj):
+    """Écrit la fiche du projet de la session (casquette du dossier et commun seulement) ; renvoie vrai si elle existe.
+    Une fiche suspecte n'est pas chargée. Même texte pour Claude Code et opencode (les deux appellent ce hook)."""
+    found = find_fiche(repo, casquette, proj)
+    if not found:
+        return False
+    path, text = found
+    bad = scan_text(path, text, inject=True)
+    if bad:
+        print(f"Note : la fiche {path} n'a pas été chargée ({bad[0][1]}) → dotfiles brain lint")
+        return True
+    if len(text) > FICHE_MAX:
+        text = text[:FICHE_MAX].rstrip() + f"\n[… fiche tronquée : lis {path}]"
+    print(f"Fiche du projet « {proj} » ({path}) :\n{text}\n")
+    return True
+
+
+def current_project(repo, cwd=None):
+    """Nom du projet de la session (dossier racine du dépôt git courant), sauf le dépôt de contexte lui-même."""
+    r = subprocess.run(["git", "-C", str(cwd or os.getcwd()), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    top = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else None
+    if not top or top.resolve() == Path(repo).resolve():
+        return ""
+    return re.sub(r"[^a-z0-9-]+", "-", project_name_of(top).lower()).strip("-")
+
+
+def has_fiche(repo, name):
+    """Une fiche existe pour ce dépôt : projets/<nom>.md, ou une fiche dont `depots:` le cite."""
+    repo = Path(repo)
+    if (repo / "projets" / f"{name}.md").exists() or (repo / "archives/projets" / f"{name}.md").exists():
+        return True
+    for d in ("projets", "archives/projets"):
+        for f in sorted((repo / d).glob("*.md")) if (repo / d).is_dir() else []:
+            depots = parse_front(f.read_text(errors="replace"))[0].get("depots", "")
+            if name in [re.sub(r"[^a-z0-9-]+", "-", x.lower()).strip("-") for x in re.split(r"[,\[\]\s]+", depots) if x]:
+                return True
+    return False
+
+
+def count_lines(text):
+    return len([line for line in text.splitlines() if line.strip()])
+
+
+def compute_status():
+    repo = repo_path()
+    st = load_state()
+    s = {
+        "enabled": True,
+        "repo": str(repo),
+        "remote": os.environ.get("DOTFILES_BRAIN_REMOTE", ""),
+        "cloned": (repo / ".git").exists(),
+        "local": is_local(repo),
+        "branch": "", "dirty": 0, "conflicts": 0, "ahead": 0, "behind": 0,
+        "last_sync": st.get("last_sync"),
+        "last_sync_ok": st.get("last_sync_ok"),
+        "last_sync_error": st.get("last_sync_error", ""),
+        "hook": hook_present(),
+        "precommit": precommit_present(repo),
+        "review_hooks": review_hook_state(),
+        "review": review_status(),
+        "curateur": {k: v for k, v in load_state().get("curateur", {}).items() if k != "archivees"},
+        "auto_memory": None,
+        "opencode_plugin": OPENCODE_PLUGIN.exists() if OPENCODE_DIR.is_dir() else None,
+        "opencode_plugin_perime": opencode_plugin_perime(),
+        "opencode_plugin_etat": opencode_plugin_state(),
+        "opencode_plugin_pose": opencode_plugin_pose(),
+        "links": [],
+        "proposals": {"branches": 0, "inbox": 0},   # propositions de la revue à relire
+    }
+    if s["local"]:
+        s["last_sync"], s["last_sync_ok"], s["last_sync_error"] = None, None, ""
+    if s["cloned"]:
+        s["branch"] = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        porcelain = git(repo, "status", "--porcelain").stdout
+        s["dirty"] = count_lines(porcelain)
+        s["conflicts"] = len([x for x in porcelain.splitlines() if x[:2] in ("UU", "AA", "DD", "AU", "UA", "UD", "DU")])
+        r = git(repo, "rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+        if r.returncode == 0 and r.stdout.split():
+            s["ahead"], s["behind"] = (int(x) for x in r.stdout.split()[:2])
+        s["links"] = [{"path": str(d), "target": str(src), "state": link_state(d, src)} for d, src in links(repo)]
+        gdir = HOME / ".claude/skills"
+        s["links"].append({"path": str(gdir), "target": "skills/commun (liens gérés)",
+                           "state": "ok" if gdir.is_dir() and not gdir.is_symlink() else "occupé" if gdir.is_symlink() else "absent"})
+        s["auto_memory"] = observe(repo)
+        s["proposals"] = proposals(repo)
+    return s
+
+
+def opencode_plugin_state():
+    """Ce que le plugin a noté (chargé quand, dernier événement) ; None s'il n'a jamais tourné."""
+    try:
+        d = json.loads(OPENCODE_STATE.read_text())
+    except (OSError, ValueError):
+        return None
+    last = d.get("last") or {}
+    return {"charge": d.get("loaded"), "derniere": last.get("quand"), "type": last.get("type"),
+            "dossier": last.get("directory"), "injecte": last.get("injected"), "code": last.get("code"),
+            "erreur": d.get("error")}
+
+
+def pending_branches(repo):
+    """Branches de revue (revue/…) et d'ingest (ingest/…) pas encore fusionnées : [(nom, référence)]. Distant : celles du remote
+    (une pull request fusionnée ou refusée les fait disparaître). Local : celles du dépôt."""
+    base = "refs/heads/" if is_local(repo) else "refs/remotes/origin/"
+    out = []
+    for ref in git(repo, "for-each-ref", "--format=%(refname:short)", *(base + p for p in ("revue/", "ingest/"))).stdout.split():
+        if git(repo, "merge-base", "--is-ancestor", ref, "HEAD").returncode != 0:
+            out.append((ref[7:] if ref.startswith("origin/") else ref, ref))
+    return out
+
+
+def proposals(repo):
+    """Propositions en attente : branches de revue pas encore fusionnées, notes dans inbox/."""
+    branches = len(pending_branches(repo))
+    inbox = repo / "inbox"
+    notes = [f for f in inbox.glob("*.md") if f.name.lower() != "readme.md"] if inbox.is_dir() else []
+    return {"branches": branches, "inbox": len(notes)}
+
+
+def review_hook_state():
+    return review_hooks_present()
+
+
+def review_status():
+    cfg, missing = review_config()
+    last = load_state().get("review", {}).get("last")
+    return {"configuree": not missing, "runner": cfg["runner"], "compte": cfg["account"], "modele": cfg["model"],
+            "manque": missing, "derniere": last}
+
+
+def cmd_status(args):
+    s = compute_status()
+    if "--json" in args:
+        print(json.dumps(s, ensure_ascii=False))
+        return
+    print(f"  Dépôt de contexte : {s['repo']}" + (f"  {D}({s['remote']}){Z}" if s["remote"] else f"  {D}(local, sans remote){Z}" if s["local"] else ""))
+    if not s["cloned"]:
+        warn("Pas encore cloné → dotfiles brain init")
+        return
+    if s["conflicts"]:
+        warn(f"{pl(s['conflicts'], 'fichier', 'fichiers')} en conflit")
+    if s["dirty"]:
+        warn(f"{pl(s['dirty'], 'modification non commitée', 'modifications non commitées')}")
+    if s["ahead"]:
+        warn(f"{pl(s['ahead'], 'commit', 'commits')} à pousser")
+    if s["behind"]:
+        warn(f"{pl(s['behind'], 'commit', 'commits')} à récupérer → dotfiles brain sync")
+    pr = s["proposals"]
+    if pr["branches"]:
+        # Avec le cockpit, la relecture s'y fait (contrôles et lint compris) : on y renvoie
+        where = "dotfiles cockpit relire" if os.environ.get("DOTFILES_COCKPIT_ON") else "dotfiles brain merge"
+        warn(f"{pl(pr['branches'], 'branche', 'branches')} de revue à relire → {where}")
+    if pr["inbox"]:
+        warn(f"{pl(pr['inbox'], 'note', 'notes')} dans inbox/ → skill ingest")
+    if s["last_sync_ok"] is False:
+        warn(f"Dernière synchronisation échouée ({s['last_sync_error']})")
+    elif s["last_sync"]:
+        ok(f"Dernière synchronisation : {s['last_sync']}")
+    for link in s["links"]:
+        if link["state"] == "ok":
+            ok(f"{link['path']} → dépôt")
+        else:
+            warn(f"{link['path']} : {link['state']}")
+    if s["hook"]:
+        ok("Hook de démarrage de session (Claude Code)")
+    else:
+        warn("Hook de démarrage absent → dotfiles brain init")
+    if s["review_hooks"]:
+        ok("Hook d'usage des skills (la revue se lance à la demande : dotfiles brain review, /retenir sous opencode)")
+    else:
+        warn("Hook d'usage des skills absent → dotfiles brain init")
+    rv = s["review"]
+    if rv["configuree"]:
+        ok(f"Revue : {rv['runner']}, compte {rv['compte']}, modèle {rv['modele']}")
+    else:
+        warn("Revue non configurée : dotfiles set brain runner | account | model")
+    if rv["derniere"]:
+        d = rv["derniere"]
+        (ok if d.get("status") in ("poussé", "rien", "relire") else warn)(f"Dernière {d.get('type')} : {d.get('status')} ({d.get('quand', '')[:10]})" + (f" {d.get('pr')}" if d.get("pr") else "")
+                                                                          + (f" : {d.get('error')}" if d.get("status") == "échec" and d.get("error") else ""))
+    cu = s["curateur"]
+    if cu.get("signalees"):
+        warn("Skills inutilisées depuis 14 jours : " + ", ".join(cu["signalees"]))
+    am = s.get("auto_memory")
+    if am and am["notes"]:
+        msg = f"Mémoire automatique de Claude Code : {pl(am['notes'], 'note', 'notes')} dans {pl(am['projets'], 'projet', 'projets')}, {am['couvertes']} déjà dans le dépôt, {pl(am['absentes'], 'absente', 'absentes')} ({am['jours']} j d'observation)"
+        (warn if am["decision"] else ok)(msg + (" → décider : la désactiver, la récupérer puis la vider, ou garder les deux" if am["decision"] else ""))
+    elif am:
+        ok(f"Mémoire automatique de Claude Code : rien à observer pour l'instant ({am['jours']} j)")
+    if s["precommit"]:
+        ok("Contrôle des secrets avant chaque commit du dépôt de contexte")
+    else:
+        warn("Contrôle avant commit absent → dotfiles brain init")
+    if s["opencode_plugin"] is True:
+        et = s["opencode_plugin_etat"]
+        if s["opencode_plugin_perime"]:
+            warn("Plugin opencode périmé (pas la version de dotfiles) → dotfiles update (ou dotfiles brain refresh)")
+        else:
+            ok("Plugin de démarrage (opencode)")
+            if not et:
+                warn("Plugin opencode jamais chargé : il le sera au prochain lancement d'opencode")
+            else:
+                ok(f"Plugin opencode chargé le {heure_locale(et['charge'])}"
+                   + (f" ; dernier événement : {et['type']} ({heure_locale(et['derniere'])})" if et["derniere"] else " ; aucune session depuis"))
+            if et and et["erreur"]:
+                warn(f"Plugin opencode, dernière erreur : {et['erreur']}")
+    elif s["opencode_plugin"] is False:
+        warn("Plugin opencode absent → dotfiles brain init")
+
+
+# ── Mémoire chaude, lint et contrôles : les règles vivent dans contexte.py (ADR 0005, § 2) ─
+
+
+
+def cmd_compile(args):
+    repo = repo_path()
+    only = next((a for a in args if not a.startswith("-")), None)
+    if only and only not in ["commun"] + casq_names(repo):
+        die(f"Casquette inconnue : {only}")
+    rep = compile_all(repo, only)
+    if "--json" in args:
+        print(json.dumps(rep, ensure_ascii=False))
+    bad = 0
+    for name, r in rep["casquettes"].items():
+        if "--json" not in args:
+            if r["problems"]:
+                warn(f"{name} : {r['problems'][0]} — non compilé")
+            else:
+                pct = round(100 * r["total"] / BUDGET)
+                (warn if r["warning"] else ok)(f"{name} : {pl(r['facts'], 'fait épinglé', 'faits épinglés')}, {pl(r['indexed'], 'indexé', 'indexés')}, {r['total']}/{BUDGET} caractères ({pct} %)" + (f" {D}({COMPILE_DIR}/{name}/MEMOIRE.md){Z}" if r["facts"] else ""))
+        bad += bool(r["problems"])
+    if bad:
+        sys.exit(1)
+
+
+def cmd_lint(args):
+    repo = repo_path()
+    issues, rep = lint(repo)
+    st = load_state()
+    st["lint_last"] = time.time()
+    save_state(st)
+    errs = [i for i in issues if i["niveau"] == "erreur"]
+    if "--json" in args:
+        print(json.dumps({"ok": not errs, "erreurs": len(errs), "alertes": len(issues) - len(errs), "problemes": issues, "budget": rep}, ensure_ascii=False))
+    else:
+        for i in issues:
+            (warn if i["niveau"] == "alerte" else lambda m: print(f"  ✗ {m}", file=sys.stderr))(f"{i['fichier']} : {i['message']}")
+        if not issues:
+            ok("Dépôt de contexte propre")
+        else:
+            print(f"  {pl(len(errs), 'erreur', 'erreurs')}, {pl(len(issues) - len(errs), 'alerte', 'alertes')}")
+    if errs:
+        sys.exit(1)
+
+
+def cmd_check(args):
+    """Contrôle les fichiers indexés (--staged, pour le hook de pré-commit) ou ceux donnés."""
+    repo = repo_path()
+    if "--staged" in args:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+        if top:
+            repo = Path(top)
+        files = git(repo, "diff", "--cached", "--name-only", "--diff-filter=ACMR").stdout.split("\n")
+        read = lambda rel: git(repo, "show", f":{rel}").stdout  # noqa: E731 — ce qui sera commité, pas le disque
+    else:
+        files = [a for a in args if not a.startswith("-")]
+        read = lambda rel: (repo / rel).read_text(errors="replace")  # noqa: E731
+    bad = 0
+    for rel in [f for f in files if f and f.endswith((".md", ".toml", ".json", ".txt", ".yml", ".yaml"))]:
+        for ln, why in scan_text(rel, read(rel)):
+            print(f"  ✗ {rel}:{ln} {why}", file=sys.stderr)
+            bad += 1
+    if bad:
+        print(f"✗ {pl(bad, 'problème', 'problèmes')} : écriture bloquée. Un nom de secret est permis, jamais sa valeur ; "
+              "aucun caractère invisible ni consigne cachée.", file=sys.stderr)
+        sys.exit(1)
+
+
+def precommit_path(repo):
+    return repo / ".git/hooks/pre-commit"
+
+
+def precommit_present(repo):
+    f = precommit_path(repo)
+    return f.is_file() and PRECOMMIT_MARK in f.read_text(errors="replace")
+
+
+def install_precommit(repo):
+    f = precommit_path(repo)
+    if precommit_present(repo):
+        return
+    if f.exists():
+        warn(f"{f} existe déjà et n'est pas le nôtre : contrôle des secrets non posé (ajoute-y « dotfiles brain check --staged »)")
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(PRECOMMIT_SH)
+    f.chmod(0o755)
+    ok("Hook de pré-commit du dépôt de contexte : secrets, injections, Unicode invisible")
+
+
+def remove_precommit(repo):
+    if precommit_present(repo):
+        precommit_path(repo).unlink()
+        ok("Hook de pré-commit retiré")
+
+
+# ── Revue de fin de session, curateur, observation (ADR 0003 § 6 et 8, ADR 0001 § 4 et 5) ─
+USAGE_FILE = STATE_DIR / "usage.jsonl"       # usage des skills sur ce Mac, versé au dépôt par la revue
+REVIEW_LEDGER = STATE_DIR / "revues.jsonl"   # coût et tokens de chaque revue, ce Mac seulement (#307)
+USAGE_MARK = STATE_DIR / "usage.exported"    # lignes déjà versées
+REVIEW_LOG = STATE_DIR / "review.log"
+REVIEW_LOCK = STATE_DIR / "review.lock"
+WORKTREE = STATE_DIR / "revue-wt"
+CURATE_EVERY = 7   # jours entre deux passages (14 et 30 jours : CURATE_WARN et CURATE_ARCHIVE, dans la bibliothèque)
+LINT_EVERY = 30                                        # jours entre deux ménages avant rappel
+MIN_TRANSCRIPT = 1500                                  # caractères de conversation au moins
+REVIEW_PROMPT = """Tu es l'agent de revue du dépôt de contexte {de_nom} (le dossier courant). Une session de travail vient de se terminer : décide ce qui mérite d'être retenu durablement.
+
+À lire : .compile/revue/conversation.txt (la conversation, secrets masqués) et .compile/revue/memoire-auto.txt (notes de la mémoire automatique de Claude Code : observation, lecture seule). Lis d'abord conventions.md, puis .compile/<casquette>/INDEX.md s'il existe (une ligne par fait), puis seulement les faits et les skills qui touchent au sujet.
+
+Retiens, dans cet ordre : 1) les préférences et corrections {de_nom} ; 2) les faits durables sur son environnement ; 3) les méthodes qui ont réussi.
+Signale aussi ce qui a échoué ou mal marché (ne te contente pas de ce qui a réussi).
+Ignore : les échecs propres à un environnement, les critiques d'un outil, les erreurs passagères, le récit d'une tâche ponctuelle, les échecs non résolus, l'avancement d'une tâche.
+Ignore aussi l'état du dépôt de travail : branches, pull requests, travail pas encore fusionné, ce que d'autres devront faire ensuite (attendre une fusion, rebaser). Cela change d'un jour à l'autre et se lit dans git.
+La mémoire complète la doc du projet, elle ne la recopie pas : les agents lisent déjà le README, docs/, les ADR, AGENTS.md ou CLAUDE.md et le code. Ne retiens rien de ce qui y est écrit, ou que la session y a écrit ; au plus une ligne qui dit où le trouver, si c'est difficile à trouver.
+Sois bref : un fait tient en quelques lignes, sans historique ni détail d'implémentation. Mieux vaut ne rien retenir qu'un fait redondant.
+
+Règles d'écriture :
+- Un fait = un fichier memoire/<casquette>/<sujet>.md, avec l'en-tête décrit dans conventions.md (source : revue / {machine} / {session} ; resume : une ligne ; epingle: true seulement pour un fait vital, le budget de la mémoire chaude est petit ; bloc : profil pour une préférence {de_nom}, notes sinon).
+- Casquette de cette session : {casquette}. Range le fait dans cette casquette. Au moindre doute, mets-le dans inbox/ ; jamais dans commun de ta propre initiative.
+- Avant d'écrire, cherche un fait ou une skill existant : corrige-le plutôt que d'en créer un, par une modification ciblée plutôt qu'une réécriture, et lis un fichier avant de le corriger. Pour une skill : corrige celle qui a servi, sinon une skill voisine, sinon ajoute un fichier d'appoint ; n'en crée une qu'en dernier recours.
+- Tu ne crées ni ne modifies de fiche projet (projets/) : le nom d'une fiche se choisit avec {nom}. Si la conversation révèle un fait durable sur un projet, mets-le dans inbox/. Dans {casquette}/ (le vault), tu peux compléter une fiche, une entrée de journal ou une ressource qui existe déjà, au format de conventions.md ; tu n'y crées pas de fiche projet ni area, et tu n'écris jamais dans le dossier d'une autre casquette.
+- Jamais de secret : le nom d'un secret est permis, jamais sa valeur.
+- Tu n'écris que dans memoire/, skills/, inbox/, log/ et {casquette}/ (une ligne en haut de log/AAAA-MM.md, format de conventions.md). Tu n'as pas d'autre outil que lire et écrire des fichiers.
+- Si rien n'est à retenir, ne change rien.
+
+Termine par une seule ligne de résumé (72 caractères au plus) : elle servira de message de commit.
+"""
+
+
+def owner_name():
+    """Comment la revue et les notes nomment la personne : dotfiles set brain owner, sinon
+    le user.name git du dépôt de contexte (son prénom), sinon « l'utilisateur »."""
+    n = os.environ.get("DOTFILES_BRAIN_OWNER", "").strip()
+    if not n:
+        try:
+            r = subprocess.run(["git", "-C", str(repo_path()), "config", "user.name"],
+                               capture_output=True, text=True, timeout=5)
+            n = r.stdout.strip().split(" ")[0] if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            n = ""
+    n = re.sub(r"[^\w .'-]", "", n)[:40].strip()
+    return n or "l'utilisateur"
+
+
+def de(nom):
+    """« de Camille », « d'Alice », « de l'utilisateur »."""
+    return ("d'" if nom[:1].lower() in "aeiouyéèêàâîôûh" and not nom.startswith("l'") else "de ") + nom
+
+
+def machine_name():
+    n = os.environ.get("DOTFILES_MACHINE") or os.uname().nodename.split(".")[0]
+    return re.sub(r"[^a-z0-9-]+", "-", n.lower()).strip("-") or "mac"
+
+
+def today():
+    return time.strftime("%Y-%m-%d")
+
+
+def append_log(wt, line):
+    """Une ligne en haut du journal du mois (log/AAAA-MM.md), créé au besoin."""
+    log = wt / "log" / f"{time.strftime('%Y-%m')}.md"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    txt = log.read_text().split("\n") if log.exists() else [f"# Journal {time.strftime('%Y-%m')}", ""]
+    i = next((k for k, x in enumerate(txt) if x.startswith("- ")), len(txt))
+    txt.insert(i, line)
+    log.write_text("\n".join(txt).rstrip("\n") + "\n")
+
+
+def secret_get(name):
+    """Valeur d'un secret du trousseau, ou None. Jamais affichée ni journalisée."""
+    if not name:
+        return None
+    r = subprocess.run([str(HOME / ".local/bin/secret"), "get", name], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def review_config():
+    keys = ("runner", "model", "account", "acct_type", "acct_url", "acct_region")
+    c = {k: os.environ.get(f"DOTFILES_REVIEW_{k.upper()}", "") for k in keys}
+    return c, [k for k in ("runner", "account", "model") if not c[k]]
+
+
+def spawn_background(args):
+    """Relance ce script en tâche détachée (le hook rend la main tout de suite)."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with REVIEW_LOG.open("a") as log:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), *args], stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=log, start_new_session=True, env=dict(os.environ))
+
+
+def acquire_lock():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        old = int(REVIEW_LOCK.read_text().strip())
+        os.kill(old, 0)
+        return False  # un autre traitement tourne
+    except (OSError, ValueError):
+        pass
+    REVIEW_LOCK.write_text(str(os.getpid()))
+    return True
+
+
+def release_lock():
+    try:
+        REVIEW_LOCK.unlink()
+    except OSError:
+        pass
+
+
+def opencode_turns(data):
+    """(rôle, texte) d'un export d'opencode (opencode session export) : {"info": …, "messages": […]}."""
+    for m in data.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("type") == "user":
+            yield "user", m.get("text")
+        elif m.get("type") == "assistant":
+            yield "assistant", "\n".join(b.get("text", "") for b in m.get("content") or []
+                                          if isinstance(b, dict) and b.get("type") == "text")
+
+
+def claude_turns(lines):
+    for line in lines:
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        msg = o.get("message") if isinstance(o.get("message"), dict) else o
+        role = msg.get("role") or o.get("type")
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        yield role, content
+
+
+def transcript_text(path, limit=60000):
+    return transcript_parse(path, limit)[0]
+
+
+def transcript_parse(path, limit=60000):
+    """(texte, lignes lues, tours reconnus) : texte de la conversation (la personne et l'agent,
+    sans les sorties d'outils), secrets masqués. Deux formats : le JSONL de Claude Code, ou
+    l'export JSON d'opencode. Un fichier long sans aucun tour reconnu : le format a changé."""
+    try:
+        raw = Path(path).read_text(errors="replace")
+    except OSError:
+        return "", -1, 0
+    turns = None
+    if raw.lstrip().startswith("{") and '"messages"' in raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("messages"), list):
+                turns = opencode_turns(data)
+        except ValueError:
+            pass
+    if turns is None:
+        turns = claude_turns(raw.splitlines())
+    out, nom = [], owner_name()
+    for role, content in turns:
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            out.append((f"## {nom[:1].upper() + nom[1:]}" if role == "user" else "## Agent") + "\n" + content.strip())
+    text = "\n\n".join(out)
+    for rx in SECRET_RES:
+        text = rx.sub("[secret masqué]", text)
+    return text[-limit:], len(raw.splitlines()) if raw.strip() else 0, len(out)
+
+
+def export_opencode_session(sid):
+    """Exporte une session d'opencode (« last » : la plus récente du projet) dans l'état de ce Mac.
+    Pas d'--sanitize : il masque tout le texte ; transcript_text masque déjà les secrets.
+    Renvoie (chemin, "") ou (None, raison)."""
+    try:
+        if sid == "last":
+            r = subprocess.run(["opencode", "session", "list", "--format", "json", "-n", "1"],
+                               capture_output=True, text=True, timeout=30)
+            found = json.loads(r.stdout or "[]") if r.returncode == 0 else []
+            if not isinstance(found, list) or (found and not isinstance(found[0], dict)):
+                return None, "réponse de « opencode session list » non reconnue (format changé ?)"
+            if not found:
+                return None, "aucune session opencode trouvée dans ce projet"
+            sid = found[0]["id"]
+        if not re.match(r"^ses_[A-Za-z0-9]+$", sid):
+            return None, f"identifiant de session invalide : {sid}"
+        r = subprocess.run(["opencode", "session", "export", sid], capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        return None, f"export opencode impossible ({e.__class__.__name__})"
+    if r.returncode != 0 or not r.stdout.strip():
+        return None, "export opencode impossible : " + ((r.stderr.strip().splitlines() or ["?"])[-1][:200])
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    f = STATE_DIR / f"export-{sid}.json"
+    f.write_text(r.stdout)
+    return str(f), ""
+
+
+def review_gateways():
+    """Comptes IA de ce Mac, fournis par dotfiles : {nom: {type, url, region, model}}."""
+    out = {}
+    for line in os.environ.get("DOTFILES_REVIEW_GATEWAYS", "").splitlines():
+        f = line.split("\t")
+        if len(f) >= 5 and f[1] in GATEWAY_TYPES:
+            out[f[0]] = {"type": f[1], "url": f[2], "region": f[3], "model": f[4]}
+    return out
+
+
+def casquette_data(repo):
+    """Casquettes du dépôt ({} sans casquettes.toml : aucun filtre)."""
+    path = repo / "casquettes.toml"
+    return Casquettes(path).data() if path.exists() else {}
+
+
+def account_owner(data, acc):
+    """Casquette qui cite ce compte, « commun » sinon."""
+    return next((n for n, d in data.items() if acc in d["comptes"]), "commun")
+
+
+def review_account(cfg, repo, casq):
+    """Compte IA de la revue d'une session de cette casquette, comme pour les agents (ADR 0007) : la passerelle
+    de la casquette, sinon son seul compte LiteLLM, sinon le compte de revue du Mac s'il est commun ou de cette
+    casquette. Jamais le compte d'une autre casquette : une session pro n'est pas relue par la passerelle perso.
+    Renvoie (cfg, "") ou (None, raison)."""
+    data = casquette_data(repo)
+    if not data:
+        return cfg, ""
+    gws = review_gateways()
+    here = data.get(casq, {})
+
+    def allowed(a):
+        return a in gws and account_owner(data, a) in ("commun", casq)
+    acc = here.get("passerelle") if allowed(here.get("passerelle") or "") else None
+    if not acc and casq != "commun":
+        mine = [a for a in here.get("comptes", []) if gws.get(a, {}).get("type") == "litellm"]
+        acc = mine[0] if len(mine) == 1 else None
+    if not acc and cfg["account"] and account_owner(data, cfg["account"]) in ("commun", casq):
+        acc = cfg["account"]
+    if not acc:
+        return None, (f"aucun compte IA autorisé pour la casquette « {casq} » : le compte de revue "
+                      f"« {cfg['account']} » est d'une autre casquette → dotfiles set casquette {casq} passerelle <compte>")
+    if acc == cfg["account"]:
+        return cfg, ""
+    g = gws[acc]
+    return dict(cfg, account=acc, acct_type=g["type"], acct_url=g["url"], acct_region=g["region"],
+                model=g["model"] or cfg["model"]), ""
+
+
+def project_casquette(data, project):
+    """Casquette d'un projet de Claude Code (dossier ~/.claude/projects/<chemin encodé>) : celle du compte git
+    dont le dossier le contient, le plus précis l'emportant ; « commun » sinon."""
+    best, best_len = "commun", -1
+    for line in os.environ.get("DOTFILES_REVIEW_FOLDERS", "").splitlines():
+        acc, _, folder = line.partition("\t")
+        enc = re.sub(r"[^A-Za-z0-9]", "-", folder.rstrip("/"))
+        if folder and (project == enc or project.startswith(enc + "-")) and len(enc) > best_len:
+            best, best_len = account_owner(data, acc), len(enc)
+    return best
+
+
+def auto_memory_notes(casq=None, repo=None):
+    """Notes de la mémoire automatique de Claude Code : (projet, note). Lecture seule.
+    Avec une casquette : seulement les projets de cette casquette et de commun (pas ceux d'une autre)."""
+    data = casquette_data(repo) if casq and repo else {}
+    notes = []
+    for f in sorted((HOME / ".claude/projects").glob("*/memory/*.md")):
+        if data and project_casquette(data, f.parent.parent.name) not in ("commun", casq):
+            continue
+        if f.name == "MEMORY.md":
+            continue
+        _, body = parse_front(f.read_text(errors="replace"))
+        for line in body.splitlines():
+            t = re.sub(r"^[\s>*+-]+", "", line).strip()
+            if len(t) >= 20 and not t.startswith("#"):
+                notes.append((f.parent.parent.name, t))
+    return notes
+
+
+def observe(repo):
+    """Compare la mémoire automatique de Claude Code aux faits du dépôt (ADR 0003 § 8)."""
+    st = load_state()
+    obs = st.setdefault("auto_memory", {})
+    obs.setdefault("since", today())
+    save_state(st)
+    notes = auto_memory_notes()
+    texts = [f["text"].lower() for f in read_facts(repo)]
+    covered = 0
+    for _, n in notes:
+        nl = n.lower()
+        if any(nl in t or t in nl or difflib.SequenceMatcher(None, nl, t).ratio() >= 0.6 for t in texts):
+            covered += 1
+    days = max(0, int((time.time() - time.mktime(time.strptime(obs["since"], "%Y-%m-%d"))) // 86400))
+    return {"since": obs["since"], "jours": days, "notes": len(notes), "couvertes": covered,
+            "absentes": len(notes) - covered, "projets": len({p for p, _ in notes}),
+            "decision": days >= 21}
+
+
+def git_out(repo, *args):
+    return git(repo, *args).stdout.strip()
+
+
+def default_branch(repo):
+    ref = git_out(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if "/" in ref:
+        return ref.split("/", 1)[1]
+    cur = git_out(repo, "symbolic-ref", "--short", "HEAD") if is_local(repo) else ""
+    return cur or "main"
+
+
+def _integrated(repo, base, ref):
+    """Les changements de ref sont-ils déjà dans base ? (fusion, squash ou rebase : chaque fichier que ref
+    a changé depuis leur ancêtre commun a le même contenu dans base)"""
+    if git(repo, "merge-base", "--is-ancestor", ref, base).returncode == 0:
+        return True
+    mb = git_out(repo, "merge-base", base, ref)
+    if not mb:
+        return False
+    paths = [p for p in git_out(repo, "diff", "--name-only", mb, ref).splitlines() if p]
+    return not paths or git(repo, "diff", "--quiet", base, ref, "--", *paths).returncode == 0
+
+
+def _free_branch(repo, branch, existing):
+    """branch, sinon branch-2, branch-3… : le premier nom qui n'existe pas encore."""
+    k, name = 2, branch
+    while name in existing:
+        name, k = f"{branch}-{k}", k + 1
+    return name
+
+
+def prepare_worktree(repo, branch):
+    """Une copie de travail à part sur la branche de revue du jour, reprise tant qu'elle n'est pas fusionnée.
+    Fusionnée (commit de fusion) : on repart de la branche principale sous le même nom (avance rapide).
+    Fusionnée en squash ou rebase : on repart de la branche principale sous un nom libre (branche-2…), car la
+    branche distante ne peut plus avancer sans réécriture. Rend (copie de travail, nom de la branche)."""
+    if WORKTREE.exists():
+        git(repo, "worktree", "remove", "--force", str(WORKTREE))
+        shutil.rmtree(WORKTREE, ignore_errors=True)
+    git(repo, "worktree", "prune")
+    base = default_branch(repo)
+    if is_local(repo):
+        heads = set(git_out(repo, "for-each-ref", "--format=%(refname:short)", f"refs/heads/{branch}*").split())
+        base_ref, pre = base, ""
+    else:
+        try:
+            git(repo, "fetch", "--quiet", "origin", base, timeout=SYNC_TIMEOUT * 2)
+            # Les branches du jour de ce Mac (branche, branche-2…) ; --prune oublie celles supprimées sur le
+            # serveur (fusionnées puis effacées) : une copie locale périmée n'est jamais reprise
+            git(repo, "fetch", "--quiet", "--prune", "origin", f"+refs/heads/{branch}*:refs/remotes/origin/{branch}*",
+                timeout=SYNC_TIMEOUT * 2)
+        except subprocess.TimeoutExpired:
+            pass
+        heads = set(x[len("origin/"):] for x in git_out(repo, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/origin/{branch}*").split())
+        pre = "origin/"
+        base_ref = f"origin/{base}" if git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}").returncode == 0 else "HEAD"
+    # La branche du jour en cours : la dernière de la série branche, branche-2, branche-3…
+    name, k = branch, 2
+    while f"{branch}-{k}" in heads:
+        name, k = f"{branch}-{k}", k + 1
+    cur = pre + name if name in heads else ""
+    start = cur or base_ref
+    if cur and _integrated(repo, base_ref, cur):
+        start = base_ref
+        if git(repo, "merge-base", "--is-ancestor", cur, base_ref).returncode != 0:
+            name = _free_branch(repo, branch, heads)   # squash ou rebase : cette branche est close
+    r = git(repo, "worktree", "add", "-q", "-B", name, str(WORKTREE), start)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "worktree impossible")
+    return WORKTREE, name
+
+
+def drop_worktree(repo):
+    git(repo, "worktree", "remove", "--force", str(WORKTREE))
+    shutil.rmtree(WORKTREE, ignore_errors=True)
+    git(repo, "worktree", "prune")
+
+
+def changed_paths(wt):
+    out = []
+    for line in git_out(wt, "status", "--porcelain", "--untracked-files=all").splitlines():
+        path = line[3:].split(" -> ")[-1].strip().strip('"')
+        out.append(path)
+    return out
+
+
+def export_usage(wt):
+    """Verse l'usage des skills de ce Mac dans .usage/<machine>.jsonl du dépôt (un fichier par machine)."""
+    try:
+        lines = USAGE_FILE.read_text().splitlines()
+    except OSError:
+        return 0
+    try:
+        done = int(USAGE_MARK.read_text().strip())
+    except (OSError, ValueError):
+        done = 0
+    new = lines[done:]
+    if not new:
+        return 0
+    # Ce qui part au dépôt partagé : l'heure arrondie au jour, sans le projet pour une casquette qui le
+    # demande (#200) ; vaut aussi pour les lignes notées avant ces règles
+    sans = usage_sans_projet(wt)
+    out = []
+    for line in new:
+        try:
+            o = json.loads(line)
+            o["ts"] = day_ts(o["ts"])
+            if (o.get("casquette") or "commun") in sans:
+                o["projet"] = ""
+            out.append(json.dumps(o, ensure_ascii=False))
+        except (ValueError, KeyError, TypeError):
+            continue
+    if out:
+        f = wt / ".usage" / f"{machine_name()}.jsonl"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with f.open("a") as fh:
+            fh.write("\n".join(out) + "\n")
+    return len(lines)
+
+
+def mark_usage_exported(total):
+    if total:
+        USAGE_MARK.write_text(str(total))
+
+
+def head_casquettes(wt):
+    """Casquettes du dépôt telles qu'elles sont committées (HEAD) : la revue ne peut pas en ajouter pour élargir son périmètre."""
+    r = git(wt, "show", f"HEAD:{CASQ_FILE}")
+    return _CONTEXTE.casq_names_of(r.stdout) if r.returncode == 0 else []
+
+
+def guard_changes(wt):
+    """Garde-fou : seuls memoire/, skills/, inbox/, .usage/, log/ et les dossiers <casquette>/ peuvent changer,
+    sans rien de suspect. Renvoie (problème bloquant ou '', chemins refusés remis en état)."""
+    refused = [p for p in changed_paths(wt) if not p.startswith(_CONTEXTE.review_allowed(head_casquettes(wt)))]
+    for p in refused:
+        if git(wt, "ls-files", "--error-unmatch", p).returncode == 0:
+            git(wt, "checkout", "HEAD", "--", p)
+        else:
+            (wt / p).unlink() if (wt / p).is_file() else shutil.rmtree(wt / p, ignore_errors=True)
+    for p in changed_paths(wt):
+        f = wt / p
+        if f.is_file() and p.endswith((".md", ".toml", ".json", ".jsonl", ".txt")):
+            found = scan_text(p, f.read_text(errors="replace"))
+            if found:
+                git(wt, "reset", "--hard", "--quiet")
+                git(wt, "clean", "-fdq")
+                return f"{p}:{found[0][0]} {found[0][1]}", refused
+    return "", refused
+
+
+def open_pr(repo, branch, title):
+    """Une pull request par machine et par jour : créée si absente. (url, message)"""
+    gh = os.environ.get("DOTFILES_BRAIN_GH", "gh")
+    slug = os.environ.get("DOTFILES_BRAIN_GH_REPO", "")
+    if not slug:
+        m = re.search(r"github\.com[:/]+([^/]+)/([^/.]+?)(?:\.git)?$", git_out(repo, "remote", "get-url", "origin"))
+        slug = f"{m.group(1)}/{m.group(2)}" if m else ""
+    if not slug:
+        return "", "dépôt distant hors GitHub : branche poussée, pull request à ouvrir à la main"
+    tok = secret_get(os.environ.get("DOTFILES_BRAIN_ACCOUNT", ""))
+    env = dict(os.environ, **({"GH_TOKEN": tok} if tok else {}))
+    owner = slug.split("/")[0]
+    try:
+        r = subprocess.run([gh, "api", f"repos/{slug}/pulls?head={owner}:{branch}&state=open", "--jq", ".[0].html_url // empty"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip(), "pull request déjà ouverte"
+        base = default_branch(repo)
+        log = git_out(repo, "log", "--format=- %s", f"origin/{base}..{branch}")
+        body = f"Revue automatique de {machine_name()} ({today()}). À relire : rien n'entre dans la mémoire avant la fusion.\n\n{log}\n"
+        r = subprocess.run([gh, "api", f"repos/{slug}/pulls", "-f", f"title={title}", "-f", f"head={branch}",
+                            "-f", f"base={base}", "-f", f"body={body}", "--jq", ".html_url"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        if r.returncode == 0:
+            return r.stdout.strip(), "pull request ouverte"
+        return "", "pull request non ouverte (gh : " + (r.stderr.strip().splitlines() or ["?"])[-1] + ")"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "", f"pull request non ouverte ({e.__class__.__name__})"
+
+
+def push_branch(repo, wt, branch):
+    try:
+        r = git(wt, "push", "--quiet", "-u", "origin", branch, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False, "délai dépassé"
+    return r.returncode == 0, (r.stderr.strip().splitlines() or [""])[-1]
+
+
+def run_agent(cfg, wt, prompt, hidden=()):
+    """Lance l'agent de revue (Claude Code ou opencode) dans la copie de travail. La clé n'est
+    lue qu'ici, passée par l'environnement du processus, jamais en argument ni journalisée.
+    hidden : dossiers de la copie de travail que l'agent n'a pas le droit de lire (autres casquettes)."""
+    env = dict(os.environ, DOTFILES_BRAIN_REVIEW="1", CLAUDE_CODE_SUBPROCESS_ENV_SCRUB="1")
+    key = secret_get(cfg["account"])
+    if not key:
+        return None, "clé du compte illisible (trousseau verrouillé ? → secret unlock)"
+    if cfg["runner"] == "claude-code":
+        cmd = ["claude", "-p", "--output-format", "json", "--model", cfg["model"], "--permission-mode", "dontAsk",
+               "--allowedTools=Read,Write,Edit,Glob,Grep", "--disallowedTools=Bash,WebFetch,WebSearch,Task,NotebookEdit",
+               "--no-session-persistence"]
+        settings = {"permissions": {"deny": [f"{t}(./{d}/**)" for d in hidden for t in ("Read", "Edit")]}} if hidden else {}
+        if cfg["acct_type"] == "bedrock":
+            env.update(AWS_BEARER_TOKEN_BEDROCK=key, CLAUDE_CODE_USE_BEDROCK="1", AWS_REGION=cfg["acct_region"] or "eu-west-3")
+        else:
+            env["ANTHROPIC_BASE_URL"] = cfg["acct_url"]
+            settings["apiKeyHelper"] = f"~/.local/bin/dotfiles-api-key {cfg['account']}"
+        if settings:
+            cmd += ["--settings", json.dumps(settings)]
+        stdin = prompt
+    else:
+        # Serveur privé du processus (--standalone), clé et fournisseur passés à ce seul processus
+        inline = {}
+        if hidden:
+            inline["permissions"] = [{"action": a, "resource": f"{d}/*", "effect": "deny"} for d in hidden for a in ("read", "edit")]
+        if cfg["acct_type"] == "bedrock":
+            provider = "amazon-bedrock"
+            env.update(AWS_BEARER_TOKEN_BEDROCK=key, AWS_REGION=cfg["acct_region"] or "eu-west-3")
+        else:
+            provider = f"litellm-{cfg['account']}"
+            env["LITELLM_API_KEY"] = key
+            inline["providers"] = {provider: {
+                "name": "LiteLLM", "env": ["LITELLM_API_KEY"], "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": cfg["acct_url"].rstrip("/") + "/v1"}, "models": {cfg["model"]: {"name": cfg["model"]}}}}
+        if inline:
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(inline)
+        cmd = ["opencode", "run", "--standalone", "--format", "json", "--model", f"{provider}/{cfg['model']}", prompt]
+        stdin = None
+    try:
+        r = subprocess.run(cmd, cwd=wt, env=env, input=stdin, capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"{cfg['runner']} : {e.__class__.__name__}"
+    if r.returncode != 0:
+        return None, f"{cfg['runner']} a échoué (code {r.returncode}) : " + (r.stderr.strip().splitlines() or ["?"])[-1][:200]
+    return r.stdout, ""
+
+
+def agent_output(runner, raw):
+    """(texte de la réponse, consommation) depuis la sortie JSON de l'agent (#307). Consommation :
+    {"cout_usd", "entree", "sortie", "cache"} (tokens), ou {} si l'outil n'en donne pas. Une sortie
+    illisible en JSON est rendue telle quelle, sans consommation."""
+    try:
+        if runner == "claude-code":
+            o = json.loads(raw)
+            u = o.get("usage") or {}
+            use = {"cout_usd": o.get("total_cost_usd"), "entree": u.get("input_tokens"), "sortie": u.get("output_tokens"),
+                   "cache": (u.get("cache_read_input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)}
+            return str(o.get("result") or ""), {k: v for k, v in use.items() if isinstance(v, (int, float))}
+        # opencode run --format json : un événement par ligne ; le texte, puis le coût et les tokens de chaque étape
+        text, use = [], {"cout_usd": 0.0, "entree": 0, "sortie": 0, "cache": 0}
+        seen = False
+        for line in raw.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            part = ev.get("part") or {}
+            if ev.get("type") == "text" and part.get("text"):
+                text.append(part["text"])
+            elif ev.get("type") == "step_finish":
+                seen = True
+                t = part.get("tokens") or {}
+                use["cout_usd"] += float(part.get("cost") or 0)
+                use["entree"] += int(t.get("input") or 0)
+                use["sortie"] += int(t.get("output") or 0) + int(t.get("reasoning") or 0)
+                c = t.get("cache") or {}
+                use["cache"] += int(c.get("read") or 0) + int(c.get("write") or 0)
+        if not text and not seen:
+            return raw, {}
+        return "\n".join(text), (use if seen else {})
+    except (ValueError, TypeError, AttributeError):
+        return raw, {}
+
+
+def usd(x):
+    """« 0,42 $ », « < 0,01 $ »."""
+    return "< 0,01 $" if 0 < x < 0.005 else f"{x:.2f} $".replace(".", ",")
+
+
+def ledger_add(casq, res, use):
+    """Journal local des revues (ce Mac seulement, jamais versé) : de quoi totaliser le coût par mois et
+    par casquette (#307)."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with REVIEW_LEDGER.open("a") as fh:
+            fh.write(json.dumps({"jour": today(), "casquette": casq, "statut": res.get("status", ""), **use},
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def ledger_month(month=None):
+    """{casquette: {"revues", "cout_usd", "entree", "sortie", "cache", "sans_cout"}} pour le mois (AAAA-MM)."""
+    month = month or time.strftime("%Y-%m")
+    out = {}
+    try:
+        lines = REVIEW_LEDGER.read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not str(o.get("jour", "")).startswith(month):
+            continue
+        c = out.setdefault(o.get("casquette") or "commun", {"revues": 0, "cout_usd": 0.0, "entree": 0, "sortie": 0, "cache": 0, "sans_cout": 0})
+        c["revues"] += 1
+        if isinstance(o.get("cout_usd"), (int, float)) and o["cout_usd"] > 0:
+            c["cout_usd"] += o["cout_usd"]
+        else:
+            c["sans_cout"] += 1
+        for k in ("entree", "sortie", "cache"):
+            c[k] += int(o.get(k) or 0)
+    return out
+
+
+def review_scope(wt, casq):
+    """(chemins que la revue peut verser, dossiers qu'elle ne peut pas lire). Sans casquettes : tout le périmètre
+    de la revue, rien de caché. Avec : la mémoire et le vault de sa casquette et de commun, jamais ceux des autres."""
+    names = head_casquettes(wt)
+    if not names:
+        return list(_CONTEXTE.review_allowed(names)), []
+    others = [n for n in names if n not in (casq, "commun")]
+    allowed = [p for p in _CONTEXTE.review_allowed([casq] if casq in names else []) if p != "memoire/"]
+    allowed += [f"memoire/{n}/" for n in dict.fromkeys(["commun", casq])]
+    hidden = [d for n in others for d in (f"memoire/{n}", n, f".compile/{n}")]
+    return allowed, hidden
+
+
+def finish_branch(repo, wt, branch, subject, who, allowed=None):
+    """Commit, pousse et ouvre la pull request. Renvoie un compte rendu."""
+    allowed = allowed if allowed is not None else _CONTEXTE.review_allowed(head_casquettes(wt))
+    paths = [p.rstrip("/") for p in allowed if (wt / p.rstrip("/")).exists()]
+    git(wt, "add", "-A", "--", *paths)
+    if not git_out(wt, "diff", "--cached", "--name-only"):
+        return {"status": "rien", "branch": branch}
+    r = git(wt, "commit", "-q", "-m", subject)
+    if r.returncode != 0:
+        return {"status": "échec", "branch": branch, "error": (r.stderr.strip() or r.stdout.strip()).splitlines()[-1][:200]}
+    if is_local(repo):
+        return {"status": "relire", "branch": branch, "commit": subject}
+    pushed, msg = push_branch(repo, wt, branch)
+    res = {"status": "poussé" if pushed else "local", "branch": branch, "commit": subject}
+    if pushed:
+        res["pr"], res["pr_message"] = open_pr(repo, branch, f"Revue {machine_name()} {today()}")
+    else:
+        res["error"] = f"push impossible ({msg}) : la branche reste locale"
+    return res
+
+
+def record_review(kind, res):
+    st = load_state()
+    rv = st.setdefault("review", {})
+    rv["last"] = {"quand": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "type": kind, **res}
+    save_state(st)
+
+
+def cmd_review(args):
+    repo = repo_path()
+    opt = {}
+    it = iter(args)
+    for a in it:
+        if a in ("--transcript", "--session", "--reason", "--casquette", "--opencode-session"):
+            opt[a[2:]] = next(it, "")
+    quiet = "--quiet" in args
+    cfg, missing = review_config()
+    if missing:
+        if quiet:
+            return
+        die("Revue non configurée : dotfiles set brain runner claude-code|opencode · set brain account <compte> · set brain model <modèle>")
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte non cloné → dotfiles brain init")
+    exported = ""
+    if opt.get("opencode-session"):
+        exported, err = export_opencode_session(opt["opencode-session"])
+        if not exported:
+            die(err)
+        opt["transcript"] = exported
+        opt.setdefault("session", Path(exported).stem.replace("export-", ""))
+    conv, nlines, nturns = transcript_parse(opt["transcript"]) if opt.get("transcript") else ("", 0, 0)
+    if exported:
+        Path(exported).unlink(missing_ok=True)
+    if opt.get("transcript") and (nlines < 0 or (nturns == 0 and nlines > 0
+                                                 and os.path.getsize(opt["transcript"]) >= MIN_TRANSCRIPT)):
+        err = ("conversation illisible" if nlines < 0 else
+               f"format de conversation non reconnu ({pl(nlines, 'ligne lue', 'lignes lues')}, aucun tour reconnu)")
+        record_review("revue", {"status": "échec", "error": err})
+        if quiet:
+            return
+        die(f"Revue impossible : {err} → le format de Claude Code ou d'opencode a sans doute changé : "
+            "ouvre une issue sur dotfiles avec la structure d'une ligne du fichier (sans son texte)")
+    if len(conv) < MIN_TRANSCRIPT and "--force" not in args:
+        if not quiet:
+            ok("Conversation trop courte : rien à retenir")
+        return
+    if not acquire_lock():
+        if not quiet:
+            warn("Une revue ou un ménage tourne déjà sur ce Mac")
+        return
+    session = re.sub(r"[^A-Za-z0-9_-]", "", opt.get("session", "")) or "manuel"
+    casq = opt.get("casquette") or os.environ.get("DOTFILES_CASQUETTE_HERE") or "commun"
+    cfg, err = review_account(cfg, repo, casq)
+    if cfg is None:
+        release_lock()
+        record_review("revue", {"status": "échec", "error": err})
+        if quiet:
+            return
+        die(f"Revue impossible : {err}")
+    branch = f"revue/{machine_name()}/{today()}"
+    try:
+        wt, branch = prepare_worktree(repo, branch)
+        allowed, hidden = review_scope(wt, casq)
+        (wt / ".compile/revue").mkdir(parents=True, exist_ok=True)
+        (wt / ".compile/revue/conversation.txt").write_text(conv + "\n")
+        notes = "\n".join(f"[{p}] {n}" for p, n in auto_memory_notes(casq, repo))
+        for rx in SECRET_RES:
+            notes = rx.sub("[secret masqué]", notes)
+        (wt / ".compile/revue/memoire-auto.txt").write_text(notes + "\n")
+        nom = owner_name()
+        prompt = REVIEW_PROMPT.format(machine=machine_name(), session=session, casquette=casq, nom=nom, de_nom=de(nom))
+        # Ce que la revue envoie au modèle (#206) : conversation, notes de mémoire automatique, consigne
+        taille = {"caracteres": len(conv) + len(notes) + len(prompt)}
+        out, err = run_agent(cfg, wt, prompt, hidden)
+        if out is None:
+            record_review("revue", {"status": "échec", "error": err, **taille})
+            if quiet:
+                return
+            die(err)
+        out, use = agent_output(cfg["runner"], out)
+        taille.update(use)
+        total = export_usage(wt)
+        blocked, refused = guard_changes(wt)
+        if blocked:
+            st = load_state()
+            st.setdefault("review", {})["alert"] = f"secret, injection ou caractère invisible : {blocked.split(' ', 1)[0]}"
+            save_state(st)
+            record_review("revue", {"status": "bloqué", "error": blocked, **taille})
+            ledger_add(casq, {"status": "bloqué"}, use)
+            warn(f"Revue bloquée, rien écrit : {blocked}")
+            return
+        first = next((x.strip() for x in out.splitlines() if x.strip()), "mémoire")[:72]
+        res = finish_branch(repo, wt, branch, f"revue : {first}\n\nmachine : {machine_name()} · session : {session} · déclencheur : {opt.get('reason') or 'manuel'}", "revue", allowed)
+        if refused:
+            res["refuses"] = refused
+        if res["status"] in ("poussé", "local", "relire"):
+            mark_usage_exported(total)
+        record_review("revue", {**res, **taille})
+        ledger_add(casq, res, use)
+        if not quiet:
+            msg = {"rien": "Rien à retenir de cette session", "poussé": f"Branche {branch} poussée" + (f" : {res.get('pr')}" if res.get("pr") else ""),
+                   "local": f"Branche {branch} commitée, push impossible",
+                   "relire": f"Branche {branch} commitée : à relire → dotfiles brain merge {branch}", "échec": "Commit impossible"}[res["status"]]
+            ok(msg) if res["status"] in ("rien", "poussé", "relire") else warn(msg + (f" ({res.get('error')})" if res.get("error") else ""))
+    finally:
+        drop_worktree(repo)
+        release_lock()
+
+
+def hook_review(which, data):
+    cfg, missing = review_config()
+    path = data.get("transcript_path") or ""
+    if missing or not path or not os.path.isfile(path):
+        return
+    st = load_state()
+    seen = st.setdefault("review", {}).setdefault("seen", {})
+    size = os.path.getsize(path)
+    sid = data.get("session_id", "")
+    if sid and size - seen.get(sid, 0) < MIN_TRANSCRIPT:
+        return
+    seen[sid] = size
+    if len(seen) > 50:
+        for k in list(seen)[:-50]:
+            seen.pop(k)
+    save_state(st)
+    args = ["review", "--quiet", "--transcript", path, "--session", sid, "--reason", "fin de session" if which == "session-end" else "avant compaction"]
+    here = os.environ.get("DOTFILES_CASQUETTE_HERE", "")
+    if here:
+        args += ["--casquette", here]
+    spawn_background(args)
+
+
+def day_ts(ts):
+    """L'heure d'un usage arrondie au jour (#200) : le curateur ne compte que des jours, le dépôt partagé
+    n'a pas à garder à quelle heure on travaille."""
+    return int(ts) // 86400 * 86400
+
+
+def usage_sans_projet(repo):
+    """Casquettes dont l'usage ne note pas le projet (casquettes.toml : usage = "sans-projet")."""
+    try:
+        return {n for n, c in Casquettes(repo / CASQ_FILE).data().items() if c.get("usage") == "sans-projet"}
+    except Exception:  # noqa: BLE001 — fichier absent ou illisible : rien à retirer
+        return set()
+
+
+def hook_skill_used(data):
+    name = (data.get("tool_input") or {}).get("skill") or (data.get("tool_input") or {}).get("name")
+    if not name or not re.match(r"^[A-Za-z0-9][A-Za-z0-9:_-]{0,80}$", str(name)):
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    casq = os.environ.get("DOTFILES_CASQUETTE_HERE", "") or "commun"
+    projet = ""
+    r = os.environ.get("DOTFILES_BRAIN_REPO", "")
+    if casq not in (usage_sans_projet(Path(os.path.expanduser(r))) if r else set()):
+        cwd = data.get("cwd") or os.getcwd()
+        top = git_root_of(cwd) if os.path.isdir(str(cwd)) else None
+        projet = project_name_of(top) if top else ""
+    with USAGE_FILE.open("a") as fh:
+        fh.write(json.dumps({"ts": day_ts(time.time()), "skill": str(name).split(":")[-1],
+                             "casquette": casq, "projet": projet}, ensure_ascii=False) + "\n")
+
+
+# ── Curateur : une skill inutilisée est signalée à 14 jours, archivée à 30 ──
+def read_usage(repo):
+    return _CONTEXTE.read_usage(repo, [USAGE_FILE])
+
+
+def skill_inventory(repo):
+    """Pour chaque skill : épinglée ?, dernier usage, sinon date d'ajout. Âge en jours.
+    La règle vit dans la bibliothèque de contenu (partagée avec le cockpit) ; ici s'y ajoute
+    l'usage de ce Mac, pas encore versé au dépôt."""
+    return _CONTEXTE.skill_inventory(repo, [USAGE_FILE])
+
+
+def curate_due(st):
+    last = st.get("curateur", {}).get("last")
+    return last is None or time.time() - last >= CURATE_EVERY * 86400
+
+
+def cmd_curate(args):
+    repo = repo_path()
+    quiet, dry = "--quiet" in args, "--dry-run" in args
+    st = load_state()
+    if not quiet and not (repo / ".git").exists():
+        die("Dépôt de contexte non cloné → dotfiles brain init")
+    inv = skill_inventory(repo)
+    live = [s for s in inv if not s["epingle"] and s["jours"] is not None]
+    # Une skill venue avec un projet n'est jamais rangée : seulement signalée, aussi longtemps qu'elle reste inutilisée
+    warned = [s for s in live if CURATE_WARN <= s["jours"] < CURATE_ARCHIVE or (s["suivi_seul"] and s["jours"] >= CURATE_ARCHIVE)]
+    old = [s for s in live if s["jours"] >= CURATE_ARCHIVE and not s["suivi_seul"]]
+    suggestions = _CONTEXTE.scope_suggestions(repo, [USAGE_FILE])
+    st["curateur"] = {"last": int(time.time()), "signalees": [s["name"] for s in warned], "suggestions": [f"{x['name']} → {x['vers']}" for x in suggestions], "a_archiver": [s["name"] for s in old], "archivees": st.get("curateur", {}).get("archivees", [])}
+    save_state(st)
+    if not quiet:
+        for s in warned:
+            if s["suivi_seul"]:
+                warn(f"skill {s['name']} ({s['portee']}) : venue avec le projet, inutilisée depuis {s['jours']} jours (signalée seulement, jamais rangée)")
+            else:
+                warn(f"skill {s['name']} ({s['portee']}) : inutilisée depuis {s['jours']} jours (archivée à {CURATE_ARCHIVE})")
+        for x in suggestions:
+            warn(f"skill {x['name']} ({x['portee']}) : {x['raison']} → dotfiles brain skills move {x['name']} --vers {x['vers']} --de {x['portee']}")
+        if not old and not warned and not suggestions:
+            ok("Aucune skill à signaler")
+    if dry or not old:
+        for s in old:
+            if not quiet:
+                warn(f"skill {s['name']} ({s['portee']}) : inutilisée depuis {s['jours']} jours → serait archivée")
+        return
+    if not acquire_lock():
+        return
+    branch = f"revue/{machine_name()}/{today()}"
+    try:
+        wt, branch = prepare_worktree(repo, branch)
+        names = []
+        for s in old:
+            scope = _CONTEXTE.archive_scope(s["portee"])
+            dest = wt / "archives/skills" / scope / s["name"]
+            if dest.exists():
+                dest = wt / "archives/skills" / scope / f"{s['name']}-{today()}"
+            if not (wt / s["dir"]).is_dir():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            git(wt, "mv", s["dir"], str(dest.relative_to(wt)))
+            names.append(f"{s['name']} ({s['portee']}, {s['jours']} j)")
+        if not names:
+            return
+        append_log(wt, f"- {today()} · curateur/{machine_name()} · skill archivée faute d'usage : {', '.join(names)}")
+        total = export_usage(wt)
+        git(wt, "add", "-A", "--", *[x for x in ("archives", "skills", "projets", "log", ".usage") if (wt / x).exists()])
+        r = git(wt, "commit", "-q", "-m", f"curateur : {pl(len(names), 'skill archivée', 'skills archivées')} faute d'usage\n\n" + "\n".join(f"- {n}" for n in names))
+        if r.returncode != 0:
+            return
+        if is_local(repo):
+            pushed = False
+            res = {"status": "relire", "branch": branch, "commit": f"curateur : {pl(len(names), 'skill', 'skills')}"}
+            mark_usage_exported(total)
+        else:
+            pushed, msg = push_branch(repo, wt, branch)
+            res = {"status": "poussé" if pushed else "local", "branch": branch, "commit": f"curateur : {pl(len(names), 'skill', 'skills')}"}
+        if pushed:
+            res["pr"], res["pr_message"] = open_pr(repo, branch, f"Revue {machine_name()} {today()}")
+            mark_usage_exported(total)
+        st = load_state()
+        st.setdefault("curateur", {}).setdefault("archivees", []).extend([s["name"] for s in old])
+        save_state(st)
+        record_review("curateur", res)
+        if not quiet:
+            ok(f"{pl(len(names), 'skill archivée', 'skills archivées')} sur {branch} : {', '.join(names)}")
+    finally:
+        drop_worktree(repo)
+        release_lock()
+
+
+# ── Relire et fusionner, scaffold, skills, passage au distant ────────────────
+
+
+def cmd_merge(args):
+    """Fusionne une branche de revue (--no-ff). Sans argument : liste ce qui attend d'être relu."""
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    pend = pending_branches(repo)
+    if not args:
+        if not pend:
+            ok("Aucune branche de revue à relire")
+            return
+        for name, ref in pend:
+            subjects = git_out(repo, "log", "--format=%s", f"HEAD..{ref}").splitlines()
+            print(f"  {name}  {D}({pl(len(subjects), 'commit', 'commits')}){Z}")
+            for line in git_out(repo, "diff", "--stat", f"HEAD...{ref}").splitlines():
+                print(f"      {line}")
+        print("  → dotfiles brain merge <branche>   (ou --all)")
+        return
+    byname = dict(pend)
+    wanted = list(byname) if args == ["--all"] else args
+    for name in wanted:
+        if name not in byname:
+            die(f"Branche de revue inconnue ou déjà fusionnée : {name} (dotfiles brain merge pour la liste)")
+    if git_out(repo, "status", "--porcelain", "--untracked-files=no"):
+        die("Modifications non commitées dans le dépôt de contexte : commite-les d'abord")
+    base = default_branch(repo)
+    if git_out(repo, "symbolic-ref", "--short", "HEAD") != base:
+        die(f"Le dépôt n'est pas sur {base} : repasse dessus avant de fusionner")
+    for name in wanted:
+        ref = byname[name]
+        outside = [p for p in git_out(repo, "diff", "--name-only", f"HEAD...{ref}").splitlines() if not _CONTEXTE.branch_path_ok(name, p, casq_names(repo))]
+        if outside:
+            die(f"{name} touche des fichiers hors du périmètre de la revue ({outside[0]}) : fusion refusée, relis-la à la main")
+    for name in wanted:
+        r = git(repo, "merge", "--no-ff", "--no-edit", "-m", f"Fusion de {name}", byname[name])
+        if r.returncode != 0:
+            git(repo, "merge", "--abort")
+            die(f"Fusion de {name} impossible (conflit ?) : {(r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout).strip() else ''}")
+        if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}").returncode == 0:
+            git(repo, "branch", "-d", name)
+        ok(f"{name} fusionnée dans {base}")
+    ensure_links(repo, take_over=False, quiet=True)
+    if has_remote(repo):
+        print("  → dotfiles brain sync pousse la fusion")
+
+
+def cmd_scaffold(args):
+    """Pose le modèle de départ : seulement ce qui manque, jamais d'écrasement."""
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    if "--casquette" in args:
+        i = args.index("--casquette")
+        os.environ["DOTFILES_BRAIN_CASQUETTE"] = args[i + 1] if i + 1 < len(args) else ""
+    if not repo_is_empty(repo) and "--yes" not in args:
+        if not sys.stdin.isatty():
+            die("Le dépôt n'est pas vide : relance avec --yes pour ajouter seulement les fichiers manquants")
+        if input("  Le dépôt n'est pas vide : ajouter seulement les fichiers manquants du modèle ? [o/N] ").strip().lower() not in ("o", "oui", "y", "yes"):
+            return
+    made = scaffold(repo)
+    if not made:
+        ok("Rien à ajouter : le modèle est déjà en place")
+        return
+    for m in made:
+        print(f"    + {m}")
+    done, how = commit_paths(repo, "Modèle de départ (dotfiles brain scaffold)")
+    (ok if done else warn)(f"{pl(len(made), 'fichier ajouté', 'fichiers ajoutés')}" + (f" ({how})" if done else f", commit impossible : {how}"))
+    ensure_links(repo, take_over=False, quiet=True)
+
+
+def template_skills():
+    tpl = find_template() / "skills/commun"
+    return sorted(f for f in tpl.glob("*/SKILL.md"))
+
+
+def skills_migrate_plan(repo):
+    """(ancien chemin, nouveau chemin) pour chaque skill rangée à plat : sa casquette si elle en déclare
+    une (metadata.casquette) et qu'elle existe dans casquettes.toml, sinon commun."""
+    casqs = set(_CONTEXTE.casq_names(repo))
+    plan = []
+    for e in _CONTEXTE.skill_entries(repo):
+        if not e["legacy"]:
+            continue
+        meta, _ = _CONTEXTE.parse_front((repo / e["dir"] / "SKILL.md").read_text(errors="replace"))
+        portee = meta.get("casquette", "") if meta.get("casquette", "") in casqs else "commun"
+        plan.append((e["dir"], f"skills/{portee}/{e['name']}"))
+    return plan
+
+
+def cmd_skills_migrate(args):
+    """Range les skills par portée (skills/commun, skills/<casquette>) et repointe ~/.claude/skills."""
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    plan = skills_migrate_plan(repo)
+    arch = [a for a in _CONTEXTE.archived_skill_entries(repo) if "/" not in a["id"]]
+    if not plan and not arch:
+        ok("Skills déjà rangées par portée")
+        ensure_links(repo, take_over=False, quiet=True)
+        return
+    for old, new in plan:
+        print(f"  {old} → {new}")
+    for a in arch:
+        print(f"  {a['dir']} → archives/skills/commun/{a['dossier']}")
+    if "--yes" not in args:
+        if not sys.stdin.isatty():
+            die("Relance avec --yes pour appliquer")
+        if input("  Ranger ces skills par portée ? [o/N] ").strip().lower() not in ("o", "oui", "y", "yes"):
+            return
+    if git_out(repo, "status", "--porcelain", "--untracked-files=no"):
+        die("Modifications non commitées dans le dépôt de contexte : commite-les d'abord")
+    for old, new in plan:
+        (repo / new).parent.mkdir(parents=True, exist_ok=True)
+        if (repo / new).exists():
+            die(f"{new} existe déjà : migration abandonnée (rien commité)")
+        git(repo, "mv", old, new)
+    for a in arch:
+        dest = repo / "archives/skills/commun" / a["dossier"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        git(repo, "mv", a["dir"], str(dest.relative_to(repo)))
+    done, how = commit_paths(repo, "skills : rangées par portée (dotfiles brain skills migrate)")
+    (ok if done else warn)(f"{pl(len(plan) + len(arch), 'dossier rangé', 'dossiers rangés')}" + (f" ({how})" if done else f", commit impossible : {how}"))
+    ensure_links(repo, take_over=False)
+
+
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
+
+
+def skill_sources(repo):
+    """Toutes les skills sources du dépôt : skills/<portée>/<nom> (gérées) et projets/<projet>/skills/<nom> (propres à un projet)."""
+    out = [{"name": e["name"], "portee": e["portee"], "dir": e["dir"], "origine": "gérée"} for e in _CONTEXTE.skill_entries(repo)]
+    for f in sorted((repo / "projets").glob("*/skills/*/SKILL.md")) if (repo / "projets").is_dir() else []:
+        out.append({"name": f.parent.name, "portee": f"projet:{f.parent.parent.parent.name}", "dir": str(f.parent.relative_to(repo)), "origine": "projet"})
+    return out
+
+
+def skill_scope(repo, value):
+    """« commun », une casquette ou « projet:<nom> » → (portée, dossier parent des skills). Refuse une casquette inconnue."""
+    if value.startswith("projet:"):
+        proj = value.split(":", 1)[1]
+        if not SKILL_NAME_RE.match(proj):
+            die(f"Nom de projet invalide : {proj}")
+        return value, f"projets/{proj}/skills"
+    if value != "commun" and value not in casq_names(repo):
+        die(f"Casquette inconnue : {value} (casquettes : commun, {', '.join(casq_names(repo)) or 'aucune'})")
+    return value, f"skills/{value}"
+
+
+def scope_option(repo, args, flag="--vers", default="commun"):
+    """Portée donnée par --casquette X, --projet Y ou <flag> VALEUR ; commun par défaut."""
+    given = []
+    for i, a in enumerate(args):
+        if a == "--casquette" and i + 1 < len(args):
+            given.append(args[i + 1])
+        elif a == "--projet" and i + 1 < len(args):
+            given.append(f"projet:{args[i + 1]}")
+        elif a == flag and i + 1 < len(args):
+            given.append(args[i + 1])
+    if len(given) > 1:
+        die("Une seule portée à la fois : --casquette X, --projet Y ou --vers VALEUR")
+    return skill_scope(repo, given[0] if given else default) if given or default else None
+
+
+def option_value(args, flag):
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+
+def positional(args, flags_with_value=()):
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in flags_with_value:
+            skip = True
+        elif not a.startswith("-"):
+            out.append(a)
+    return out
+
+
+def find_skill(repo, name, de=None):
+    found = [e for e in skill_sources(repo) if e["name"] == name and (de is None or e["portee"] == de)]
+    if not found:
+        die(f"Skill inconnue : {name}" + (f" (portée {de})" if de else "") + " → dotfiles brain skills list")
+    if len(found) > 1:
+        die(f"« {name} » existe dans plusieurs portées ({', '.join(e['portee'] for e in found)}) : précise --de <portée>")
+    return found[0]
+
+
+def skills_ready(repo):
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    if git_out(repo, "status", "--porcelain", "--untracked-files=no"):
+        die("Modifications non commitées dans le dépôt de contexte : commite-les d'abord")
+
+
+def skills_done(repo, message, paths, staged=False):
+    done, how = commit_paths(repo, message, paths, add=not staged)
+    (ok if done else warn)(message + (f" ({how})" if done else f" : commit impossible : {how}"))
+    try:
+        apply_skills(repo)   # les liens sont une vue calculée de la source
+    except Exception:  # noqa: BLE001 — la source est écrite ; les liens se refont au prochain apply
+        pass
+
+
+def skill_stats(repo):
+    """dir → usage et état de chaque skill source (même calcul que le curateur et le cockpit)."""
+    out = {}
+    for s in skill_inventory(repo):
+        out[s["dir"]] = {"usages": s["usages"], "dernier_usage": time.strftime("%Y-%m-%d", time.gmtime(s["dernier_usage"])) if s["dernier_usage"] else None,
+                         "jours": s["jours"], "etat": _CONTEXTE.freshness(s), "venue_du_projet": s["suivi_seul"], "epingle": s["epingle"]}
+    return out
+
+
+ETATS = {"ok": "", "a_surveiller": "à surveiller", "a_archiver": "à archiver", "epinglee": "épinglée", "inconnue": ""}
+
+
+def skills_list(repo, args):
+    stats = skill_stats(repo)
+    projects = _CONTEXTE.projects_map()
+    for e in skill_sources(repo):   # écart avec l'original du projet (ADR 0009 § 6) : calculé seulement pour les copies adoptées
+        dr = drift_of(repo, e, projects)
+        if dr:
+            stats.setdefault(e["dir"], {})["ecart"] = dr["etat"]
+    ici, proj = "--ici" in args, option_value(args, "--projet")
+    if ici:
+        root = git_root_of(Path.cwd())
+        if not root or os.path.realpath(root) == os.path.realpath(repo):
+            die("--ici : lance la commande dans le dossier d'un projet (un dépôt git autre que le dépôt de contexte)")
+        proj = project_name_of(root)
+    note = ""
+    if proj:
+        casq = option_value(args, "--casquette") or (os.environ.get("DOTFILES_CASQUETTE_HERE", "") if ici else _CONTEXTE.project_casquette(repo, proj))
+        if casq and casq != "commun" and casq not in casq_names(repo):
+            die(f"Casquette inconnue : {casq}")
+        if not casq or casq == "commun":
+            casq, note = "", f"casquette de « {proj} » inconnue : ses skills de casquette ne sont pas comptées (--casquette X pour la donner)"
+        eff, masked = _CONTEXTE.effective_skills(skill_sources(repo), proj, casq)
+        rows = [{"nom": e["name"], "portee": e["portee"], "origine": e["origine"], "dossier": e["dir"], "archivee": False, **stats.get(e["dir"], {})} for e in eff]
+        for r in rows:
+            r["masque"] = [m["portee"] for m in masked if m["name"] == r["nom"]]
+        if ici:
+            effective = {r["nom"] for r in rows}
+            for c in unmanaged_skills(repo, Path.cwd()):
+                rows.append({"nom": c["name"], "portee": "locale", "origine": "non gérée", "dossier": str(c["path"]), "archivee": False,
+                             "suivie": c["suivie"], "masque_la_skill_geree": c["name"] in effective and not c["suivie"]})
+    else:
+        rows = [{"nom": e["name"], "portee": e["portee"], "origine": e["origine"], "dossier": e["dir"], "archivee": False, **stats.get(e["dir"], {})} for e in skill_sources(repo)]
+        rows += [{"nom": a["dossier"], "portee": a["portee"], "origine": "gérée", "dossier": a["dir"], "archivee": True} for a in _CONTEXTE.archived_skill_entries(repo)]
+    if "--json" in args:
+        print(json.dumps(rows, ensure_ascii=False))
+        return
+    if not rows:
+        print("  Aucune skill dans le dépôt de contexte." if not proj else f"  Aucune skill pour le projet « {proj} ».")
+    if proj:
+        print(f"  Skills effectives du projet « {proj} »" + (f" (casquette {casq})" if casq else "") + " :")
+    for r in rows:
+        extra = []
+        if r.get("venue_du_projet"):
+            extra.append("venue avec le projet")
+        if r.get("archivee"):
+            extra.append("archivée")
+        elif "usages" in r:
+            extra.append(f"{pl(r['usages'], 'usage', 'usages')} en {_CONTEXTE.USAGE_DAYS} j" + (f", dernier {r['dernier_usage']}" if r["dernier_usage"] else ", jamais utilisée"))
+            if ETATS.get(r["etat"]):
+                extra.append(ETATS[r["etat"]])
+        if r.get("ecart") and r["ecart"] not in ("identique",):
+            extra.append(_CONTEXTE.DRIFT_LABELS[r["ecart"]])
+        if r.get("masque"):
+            extra.append("masque " + ", ".join(r["masque"]))
+        if r["portee"] == "locale":
+            extra.append("déjà suivie" if r["suivie"] else "pas suivie (skills adopt)")
+            if r["masque_la_skill_geree"]:
+                extra.append("masque la version du dépôt")
+        print(f"  {r['nom']:<28} {r['portee']:<18} {r['origine']:<9}" + (f"  ({' · '.join(extra)})" if extra else ""))
+    if note:
+        warn(note)
+
+
+def skills_add(repo, args):
+    name = (positional(args, ("--casquette", "--projet", "--vers", "--description")) or [""])[0]
+    desc = (option_value(args, "--description") or "").strip()
+    if not SKILL_NAME_RE.match(name):
+        die("Usage : dotfiles brain skills add <nom> --description \"quand l'utiliser\" [--casquette X | --projet Y]  (nom : minuscules, chiffres et tirets)")
+    if not desc:
+        die("--description est obligatoire : c'est elle qui décide quand l'agent charge la skill")
+    portee, parent = scope_option(repo, args)
+    dest = f"{parent}/{name}"
+    if (repo / dest).exists():
+        die(f"{dest} existe déjà : rien n'est écrit")
+    text = _CONTEXTE.new_skill_text(name, desc, portee)
+    found = scan_text(f"{dest}/SKILL.md", text)
+    if found:
+        die(f"Contenu suspect ({found[0][1]}) : rien n'est écrit")
+    skills_ready(repo)
+    (repo / dest).mkdir(parents=True)
+    (repo / dest / "SKILL.md").write_text(text)
+    same = [e["portee"] for e in skill_sources(repo) if e["name"] == name and e["dir"] != dest]
+    if same:
+        warn(f"« {name} » existe aussi dans : {', '.join(same)} (le projet l'emporte sur la casquette, puis sur commun)")
+    skills_done(repo, f"skills : {name} ajoutée ({portee})", [dest])
+    print(f"  À compléter : {repo / dest / 'SKILL.md'}")
+
+
+def skills_move(repo, args):
+    name = (positional(args, ("--casquette", "--projet", "--vers", "--de")) or [""])[0]
+    if not name or not any(a in args for a in ("--vers", "--casquette", "--projet")):
+        die("Usage : dotfiles brain skills move <nom> --vers commun|<casquette>|projet:<nom> [--de <portée>]")
+    src = find_skill(repo, name, option_value(args, "--de"))
+    portee, parent = scope_option(repo, args, default=None)
+    dest = f"{parent}/{name}"
+    if portee == src["portee"]:
+        die(f"« {name} » est déjà dans la portée {portee}")
+    if (repo / dest).exists():
+        die(f"{dest} existe déjà : rien n'est déplacé")
+    skills_ready(repo)
+    (repo / dest).parent.mkdir(parents=True, exist_ok=True)
+    r = git(repo, "mv", src["dir"], dest)
+    if r.returncode != 0:
+        die(f"git mv a échoué : {(r.stderr or r.stdout).strip()}")
+    md = repo / dest / "SKILL.md"
+    old_text = md.read_text(errors="replace")
+    new_text = _CONTEXTE.moved_text(old_text, portee)
+    if new_text != old_text:   # elle quitte la portée du projet : plus d'origine projet, donc archivable ; la provenance reste
+        md.write_text(new_text)
+        git(repo, "add", "--", str(md.relative_to(repo)))
+        print("  Elle quitte la portée du projet : le curateur pourra l'archiver si elle n'est plus utilisée (source et empreinte restent, l'écart se calcule toujours).")
+    skills_done(repo, f"skills : {name} déplacée de {src['portee']} vers {portee}", None, staged=True)
+
+
+def skills_archive(repo, args):
+    name = (positional(args, ("--de",)) or [""])[0]
+    if not name:
+        die("Usage : dotfiles brain skills archive <nom> [--de <portée>]")
+    src = find_skill(repo, name, option_value(args, "--de"))
+    meta, _ = _CONTEXTE.parse_front((repo / src["dir"] / "SKILL.md").read_text(errors="replace"))
+    if meta.get("epingle", "").lower() == "true":
+        die(f"« {name} » est épinglée : désépingle-la (metadata.epingle: false) avant de l'archiver")
+    scope = _CONTEXTE.archive_scope(src["portee"])
+    dest = f"archives/skills/{scope}/{name}"
+    for suffix in (time.strftime("-%Y-%m-%d"), time.strftime("-%Y-%m-%d-%H%M%S")):
+        if not (repo / dest).exists():
+            break
+        dest = f"archives/skills/{scope}/{name}{suffix}"
+    if (repo / dest).exists():
+        die(f"{dest} existe déjà : rien n'est archivé")
+    skills_ready(repo)
+    (repo / dest).parent.mkdir(parents=True, exist_ok=True)
+    r = git(repo, "mv", src["dir"], dest)
+    if r.returncode != 0:
+        die(f"git mv a échoué : {(r.stderr or r.stdout).strip()}")
+    skills_done(repo, f"skills : {name} archivée ({src['portee']})", None, staged=True)
+
+
+def skills_rm(repo, args):
+    name = (positional(args, ("--de", "--confirme")) or [""])[0]
+    if not name:
+        die("Usage : dotfiles brain skills rm <nom | portée/dossier archivé> [--de <portée>] [--confirme <nom>]  (l'archivage est la voie par défaut)")
+    arch = next((a for a in _CONTEXTE.archived_skill_entries(repo) if a["id"] == name), None)
+    if arch:
+        target, label = arch["dir"], arch["id"]
+    else:
+        src = find_skill(repo, name, option_value(args, "--de"))
+        meta, _ = _CONTEXTE.parse_front((repo / src["dir"] / "SKILL.md").read_text(errors="replace"))
+        if meta.get("epingle", "").lower() == "true":
+            die(f"« {name} » est épinglée : désépingle-la avant de la supprimer")
+        target, label = src["dir"], name
+    given = option_value(args, "--confirme")
+    if given is None:
+        if not sys.stdin.isatty():
+            die(f"Suppression : relance avec --confirme {label}")
+        print(f"  Supprimer {target} ? L'historique git la garde, mais elle ne sera plus dans le dépôt (skills archive la met de côté).")
+        given = input(f"  Tape « {label} » pour confirmer : ").strip()
+    if given != label:
+        die("Confirmation différente du nom : rien n'est supprimé")
+    skills_ready(repo)
+    r = git(repo, "rm", "-r", "-q", target)
+    if r.returncode != 0:
+        die(f"git rm a échoué : {(r.stderr or r.stdout).strip()}")
+    skills_done(repo, f"skills : {label} supprimée", None, staged=True)
+
+
+ADOPT_DIRS = (".claude/skills", ".agents/skills", ".opencode/skills")   # comme contexte.ADOPT_DIRS : le script se charge aussi sans la bibliothèque
+ADOPT_DOC_EXT = (".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv")   # le reste est du code : relecture obligatoire
+ADOPT_MAX_FILES, ADOPT_MAX_BYTES = 100, 400_000
+
+
+def unmanaged_skills(repo, cwd):
+    """Skills qui ne viennent pas de brain : dans ~/.{claude,agents,opencode}/skills et dans ceux du dépôt courant."""
+    root = git_root_of(cwd)
+    bases = [(HOME, "global", None, "")]
+    if root and os.path.realpath(root) != os.path.realpath(repo):
+        bases.append((root, "projet", root, project_name_of(root)))
+    return _CONTEXTE.unmanaged_skills(repo, bases, set(load_manifest()["links"]))
+
+
+def adopt_inspect(src):
+    """(fichiers de code à relire, problèmes bloquants) d'une skill à copier. Jamais la valeur trouvée."""
+    code, problems, count, size = [], [], 0, 0
+    for dirpath, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for d in list(dirs):
+            if os.path.islink(os.path.join(dirpath, d)):
+                problems.append(f"{os.path.relpath(os.path.join(dirpath, d), src)} : lien symbolique")
+                dirs.remove(d)
+        for f in sorted(files):
+            full = os.path.join(dirpath, f)
+            rel = os.path.relpath(full, src)
+            if os.path.islink(full):
+                problems.append(f"{rel} : lien symbolique")
+                continue
+            count += 1
+            size += os.path.getsize(full)
+            data = Path(full).read_bytes()
+            try:
+                text = data.decode("utf-8") if b"\0" not in data else None
+            except UnicodeDecodeError:
+                text = None
+            if text is None:
+                problems.append(f"{rel} : fichier binaire, non contrôlable")
+                continue
+            problems += [f"{rel}:{n} {why}" for n, why in scan_text(f"skills/x/{rel}", text, inject=True)]
+            if not rel.endswith(ADOPT_DOC_EXT) or text.startswith("#!") or os.access(full, os.X_OK) or "scripts" in Path(rel).parts:
+                code.append(rel)
+    if count > ADOPT_MAX_FILES or size > ADOPT_MAX_BYTES:
+        problems.append(f"trop volumineuse ({count} fichiers, {size // 1000} Ko) : la limite est {ADOPT_MAX_FILES} fichiers et {ADOPT_MAX_BYTES // 1000} Ko")
+    return code, problems
+
+
+def adopted_copies(repo):
+    """dir → (en-tête de SKILL.md) des skills du dépôt qui viennent d'un projet (metadata.source: projet:<nom>)."""
+    out = {}
+    for e in skill_sources(repo):
+        try:
+            meta, _ = _CONTEXTE.parse_front((repo / e["dir"] / "SKILL.md").read_text(errors="replace"))
+        except OSError:
+            continue
+        if meta.get("source", "").startswith("projet:"):
+            out[e["dir"]] = {**meta, "_portee": e["portee"], "_nom": e["name"]}
+    return out
+
+
+def adopt_one(repo, cand, portee, relu):
+    """Copie une skill non gérée dans le dépôt de contexte. L'original n'est ni déplacé ni remplacé.
+    Une skill d'un projet garde sa provenance (source, chemin, empreinte) : l'écart avec l'original se calcule ensuite."""
+    portee, parent = skill_scope(repo, portee)
+    dest = f"{parent}/{cand['name']}"
+    if (repo / dest).exists():
+        die(f"{dest} existe déjà : rien n'est copié")
+    chemin = os.path.relpath(cand["path"], cand["root"]) if cand["kind"] == "projet" and cand.get("root") else ""
+    if chemin:
+        for d, m in adopted_copies(repo).items():
+            if m.get("source") == f"projet:{cand['projet']}" and m.get("source-chemin") == chemin:
+                die(f"« {cand['name']} » est déjà adoptée ({d}) : une skill n'existe qu'une fois dans le dépôt → dotfiles brain skills move {cand['name']} --vers <portée>")
+    code, problems = adopt_inspect(cand["real"])
+    if problems:
+        die(f"« {cand['name']} » refusée, rien n'est copié : {problems[0]}" + (f" (+ {pl(len(problems) - 1, 'autre', 'autres')})" if len(problems) > 1 else ""))
+    if code and not relu:
+        die(f"« {cand['name']} » contient du code exécuté par l'agent ({', '.join(code[:5])}{'…' if len(code) > 5 else ''}) : relis-le, puis relance avec --relu")
+    skills_ready(repo)
+    shutil.copytree(cand["real"], repo / dest, symlinks=False, ignore=shutil.ignore_patterns(".git"))
+    if chemin:
+        # Venue avec le projet : provenance et empreinte (la base de la comparaison). `origine: projet` (jamais rangée) tant qu'elle reste dans la portée du projet.
+        f = repo / dest / "SKILL.md"
+        text = _CONTEXTE.provenance_text(f.read_text(errors="replace"), cand["projet"], chemin, _CONTEXTE.tree_hash(cand["real"]))
+        f.write_text(text if portee.startswith("projet:") else _CONTEXTE.moved_text(text, portee))
+        _CONTEXTE.remember_project(cand["projet"], cand["root"])
+    skills_done(repo, f"skills : {cand['name']} adoptée ({portee})", [dest])
+    print(f"  L'original reste en place : {cand['path']}. Tant qu'il existe sous le même nom, il masque la version gérée (dotfiles brain skills apply le signale).")
+    if chemin:
+        print(f"  Le projet reste la source : dotfiles brain skills sync {cand['name']} recopie ses changements ; skills detach {cand['name']} fait de la copie la source.")
+
+
+def skills_adopt(repo, args):
+    cands = unmanaged_skills(repo, Path.cwd())
+    name = (positional(args, ("--vers", "--depuis")) or [""])[0]
+    depuis = option_value(args, "--depuis")
+    vers = option_value(args, "--vers")
+    if depuis:
+        cands = [c for c in cands if str(c["path"]).startswith(os.path.expanduser(depuis)) or str(c["real"]).startswith(os.path.realpath(os.path.expanduser(depuis)))]
+    proj = project_name_of(git_root_of(Path.cwd())) if git_root_of(Path.cwd()) else ""
+    if name:
+        found = [c for c in cands if c["name"] == name]
+        if not found:
+            die(f"Aucune skill non gérée nommée « {name} » ici (dotfiles brain skills adopt les liste)")
+        if len(found) > 1:
+            die(f"« {name} » existe à plusieurs endroits ({', '.join(str(c['path']) for c in found)}) : précise --depuis <dossier>")
+        if not vers and found[0]["kind"] == "projet":
+            vers = f"projet:{found[0]['projet']}"   # venue avec le projet : elle y reste, sauf avis contraire
+            print(f"  Portée : {vers} (la skill vient de ce projet ; --vers <portée> pour en choisir une autre)")
+        if not vers:
+            die("Usage : dotfiles brain skills adopt <nom> --vers commun|<casquette>|projet:<nom> [--relu]  (--vers est facultatif pour une skill versionnée dans le projet où tu es)")
+        return adopt_one(repo, found[0], vers, "--relu" in args)
+    if not cands:
+        print("  Aucune skill non gérée ici.")
+        return
+    interactive = sys.stdin.isatty() and "--liste" not in args
+    for c in cands:
+        code, problems = adopt_inspect(c["real"])
+        flags = (" · code à relire : " + ", ".join(code[:3]) + ("…" if len(code) > 3 else "") if code else "") + (" · REFUSÉE : " + problems[0] if problems else "")
+        print(f"  {c['name']:<28} {c['kind']:<8} {c['path']}{flags}" + ("  (déjà suivie)" if c["suivie"] else ""))
+        if not interactive or problems or c["suivie"]:
+            continue
+        suggestion = "commun" if c["kind"] == "global" else (f"projet:{proj}" if proj else "commun")
+        answer = input(f"    Copier dans le dépôt de contexte ? Portée (commun, une casquette, projet:<nom> ; « o » = {suggestion}), Entrée = laisser : ").strip()
+        if not answer:
+            continue
+        relu = False
+        if code:
+            relu = input(f"    Elle contient du code. Tape « {c['name']} » pour confirmer que tu l'as relue : ").strip() == c["name"]
+        adopt_one(repo, c, suggestion if answer.lower() == "o" else answer, relu)
+    if not interactive:
+        print("  → dotfiles brain skills adopt <nom> --vers <portée> [--relu] pour en copier une (jamais automatique).")
+
+
+def drift_of(repo, e, projects=None):
+    """Écart d'une skill source avec son original (ou None si elle ne vient pas d'un projet)."""
+    return _CONTEXTE.skill_drift(repo, e["dir"], projects if projects is not None else _CONTEXTE.projects_map())
+
+
+def skill_original(repo, e, drift):
+    root = drift["racine"] or ""
+    return _CONTEXTE.original_dir(root, drift["chemin"]) if root else None
+
+
+def skills_sync(repo, args):
+    """Recopie l'original du projet dans la copie (jamais l'inverse : dotfiles n'écrit pas dans le dépôt du projet)."""
+    if "--relier" in args:
+        return skills_relier(repo, args)
+    name = (positional(args, ("--de",)) or [""])[0]
+    if not name:
+        die("Usage : dotfiles brain skills sync <nom> [--de <portée>] [--relu] [--ecraser] | sync --relier")
+    e = find_skill(repo, name, option_value(args, "--de"))
+    dr = drift_of(repo, e)
+    if dr is None:
+        die(f"« {name} » ne vient pas d'un projet (pas de metadata.source) : rien à synchroniser")
+    etat = dr["etat"]
+    if etat == "introuvable":
+        die(f"L'original de « {name} » est introuvable sur ce Mac (projet « {dr['projet']} » : {dr['racine'] or 'dossier inconnu'}) → ouvre une session dans le projet, puis relance")
+    if etat == "identique":
+        return ok(f"{name} : identique à l'original du projet « {dr['projet']} »")
+    if etat == "copie_modifiee":
+        return warn(f"{name} : seule la copie a changé, le projet n'a pas bougé : rien à recopier. Pour faire de la copie la source : dotfiles brain skills detach {name}")
+    orig = skill_original(repo, e, dr)
+    changed, diff = _CONTEXTE.drift_diff(repo, e["dir"], orig)
+    if etat in ("conflit", "non_reliee") and "--ecraser" not in args:
+        warn(f"{name} : {_CONTEXTE.DRIFT_LABELS[etat]} (fichiers : {', '.join(changed) or 'aucun'})")
+        if diff:
+            print(diff)
+        die(f"Rien n'est copié : dotfiles ne choisit pas entre les deux. Garder la copie : skills detach {name} · prendre le projet : skills sync {name} --ecraser")
+    code, problems = adopt_inspect(orig)
+    if problems:
+        die(f"« {name} » refusée, rien n'est copié : {problems[0]}" + (f" (+ {pl(len(problems) - 1, 'autre', 'autres')})" if len(problems) > 1 else ""))
+    cur = {rel: f.read_bytes() for rel, f in _CONTEXTE._skill_files(repo / e["dir"])}
+    new_code = [c for c in code if (orig / c).read_bytes() != cur.get(c)]
+    if new_code and "--relu" not in args:
+        die(f"Le code de « {name} » a changé dans le projet ({', '.join(new_code[:5])}{'…' if len(new_code) > 5 else ''}) : relis-le, puis relance avec --relu")
+    skills_ready(repo)
+    files = _CONTEXTE.synced_files(repo, e["dir"], orig)
+    dest = repo / e["dir"]
+    for child in list(dest.iterdir()):
+        shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+    for rel, data in files.items():
+        f = dest / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+        f.chmod((orig / rel).stat().st_mode & 0o777)
+    skills_done(repo, f"skills : {name} mise à jour depuis le projet {dr['projet']}", [e["dir"]])
+
+
+def skills_relier(repo, args):
+    """Relie les copies adoptées avant la provenance : source et chemin retrouvés dans le projet ; l'empreinte seulement si la copie est identique à l'original."""
+    skills_ready(repo)
+    projects, done = dict(_CONTEXTE.projects_map()), []
+    root = git_root_of(Path.cwd())
+    if root and os.path.realpath(root) != os.path.realpath(repo):
+        projects[project_name_of(root)] = str(root)
+    for e in skill_sources(repo):
+        f = repo / e["dir"] / "SKILL.md"
+        meta, _ = _CONTEXTE.parse_front(f.read_text(errors="replace"))
+        if meta.get("origine") != "projet" or meta.get("source-empreinte") or not e["portee"].startswith("projet:"):
+            continue
+        proj = e["portee"].split(":", 1)[1]
+        for sub in ADOPT_DIRS:
+            orig = _CONTEXTE.original_dir(projects.get(proj), f"{sub}/{e['name']}")
+            if orig:
+                break
+        else:
+            warn(f"{e['name']} : original introuvable (projet « {proj} » : {projects.get(proj) or 'dossier inconnu'})")
+            continue
+        same = _CONTEXTE.tree_hash(orig) == _CONTEXTE.tree_hash(repo / e["dir"])
+        text = f.read_text(errors="replace")
+        for k, v in (("source", f"projet:{proj}"), ("source-chemin", f"{sub}/{e['name']}")) + ((("source-empreinte", _CONTEXTE.tree_hash(orig)),) if same else ()):
+            text = _CONTEXTE.with_meta(text, k, v)
+        f.write_text(text)
+        done.append(e["dir"])
+        print(f"  {e['name']} : reliée" + ("" if same else " (la copie diffère de l'original : écart « provenance incomplète » → skills sync " + e["name"] + " pour voir la différence)"))
+    if not done:
+        return print("  Aucune copie à relier ici.")
+    skills_done(repo, f"skills : {pl(len(done), 'copie reliée', 'copies reliées')} à leur projet", done)
+
+
+def skills_detach(repo, args):
+    """La copie devient la source : plus de suivi de l'original, plus d'origine projet ; l'ancienne source reste notée."""
+    name = (positional(args, ("--de",)) or [""])[0]
+    if not name:
+        die("Usage : dotfiles brain skills detach <nom> [--de <portée>]")
+    e = find_skill(repo, name, option_value(args, "--de"))
+    f = repo / e["dir"] / "SKILL.md"
+    old = f.read_text(errors="replace")
+    meta, _ = _CONTEXTE.parse_front(old)
+    if not meta.get("source") and meta.get("origine") != "projet":
+        die(f"« {name} » n'est pas suivie par rapport à un projet : rien à détacher")
+    skills_ready(repo)
+    f.write_text(_CONTEXTE.detached_text(old))
+    skills_done(repo, f"skills : {name} détachée de {meta.get('source') or 'son projet'}", [e["dir"]])
+    print("  Le curateur la traite maintenant comme une skill ordinaire. L'original du projet, s'il existe, reste en place et masque la copie : à supprimer côté projet si besoin.")
+
+
+def skills_restore(repo, args):
+    """Remet une skill archivée dans skills/<portée>/ (ou projets/<projet>/skills/), là où les agents la chargent."""
+    name = (positional(args, ("--de",)) or [""])[0]
+    if not name:
+        die("Usage : dotfiles brain skills restore <nom|portée/dossier> [--de <portée>]  (skills list montre les archivées)")
+    de = option_value(args, "--de")
+    found = [a for a in _CONTEXTE.archived_skill_entries(repo) if (a["id"] == name or a["dossier"] == name or re.sub(r"-\d{4}-\d{2}-\d{2}(-\d{6})?$", "", a["dossier"]) == name) and (not de or a["portee"] == de)]
+    if not found:
+        die(f"Aucune skill archivée nommée « {name} » (dotfiles brain skills list)")
+    if len(found) > 1:
+        die(f"« {name} » est archivée plusieurs fois ({', '.join(a['id'] for a in found)}) : donne l'identifiant portée/dossier")
+    a = found[0]
+    nom = re.sub(r"-\d{4}-\d{2}-\d{2}(-\d{6})?$", "", a["dossier"])
+    dest = f"{a['cible']}/{nom}"
+    if (repo / dest).exists():
+        die(f"{dest} existe déjà : rien n'est restauré")
+    code, problems = adopt_inspect(repo / a["dir"])
+    if problems:
+        die(f"« {nom} » refusée, rien n'est restauré : {problems[0]}" + (f" (+ {pl(len(problems) - 1, 'autre', 'autres')})" if len(problems) > 1 else ""))
+    skills_ready(repo)
+    (repo / dest).parent.mkdir(parents=True, exist_ok=True)
+    r = git(repo, "mv", a["dir"], dest)
+    if r.returncode != 0:
+        die(f"git mv a échoué : {(r.stderr or r.stdout).strip()}")
+    skills_done(repo, f"skills : {nom} restaurée ({a['portee']})", None, staged=True)
+
+
+def skills_lint(repo, args):
+    """Contrôle en lecture seule des portées de skills : doublon de nom entre portées, dossier de casquette inconnue,
+    lien posé par brain cassé, skill non gérée qui masque une skill du dépôt. Code de sortie 1 s'il y a un constat."""
+    found, casq = [], set(casq_names(repo))
+    sources = skill_sources(repo)
+    by_name = {}
+    for e in sources:
+        by_name.setdefault(e["name"], []).append(e["portee"])
+    for name, portees in sorted(by_name.items()):
+        if len(portees) > 1:
+            found.append(("doublon", f"« {name} » existe dans {', '.join(sorted(portees))} (le projet l'emporte sur la casquette, puis sur commun)"))
+    for e in sources:
+        if e["portee"] != "commun" and not e["portee"].startswith("projet:") and e["portee"] not in casq:
+            found.append(("casquette inconnue", f"{e['dir']} : « {e['portee']} » n'est pas une casquette (casquettes : {', '.join(sorted(casq)) or 'aucune'})"))
+    for a in _CONTEXTE.archived_skill_entries(repo):
+        if a["portee"] != "commun" and not a["portee"].startswith("projet:") and a["portee"] not in casq:
+            found.append(("casquette inconnue", f"{a['dir']} : « {a['portee']} » n'est pas une casquette"))
+    for key in sorted(load_manifest()["links"]):
+        link = Path(key)
+        if link.is_symlink() and not link.exists():
+            found.append(("lien cassé", f"{key} → {os.readlink(link)} (→ dotfiles brain skills apply)"))
+    managed = set(by_name)
+    projects = _CONTEXTE.projects_map()
+    drifts = {e["dir"]: (e, drift_of(repo, e, projects)) for e in sources}
+    for d, (e, dr) in sorted(drifts.items()):
+        if dr and dr["etat"] not in ("identique", "introuvable"):
+            found.append(("écart", f"{e['name']} ({e['portee']}) : {_CONTEXTE.DRIFT_LABELS[dr['etat']]} (projet « {dr['projet']} ») → dotfiles brain skills sync {e['name']}"))
+    adoptees = {(dr["projet"], os.path.basename(dr["chemin"])) for e, dr in drifts.values() if dr}
+    for c in unmanaged_skills(repo, Path(os.getcwd())):
+        if c["name"] in managed and not c["suivie"] and (c["projet"], c["name"]) not in adoptees:   # une skill du projet suivie par dotfiles est la même, pas une masquée
+            found.append(("masquée", f"{c['path']} masque la skill « {c['name']} » du dépôt de contexte (la version du dépôt est ignorée là)"))
+    if "--json" in args:
+        print(json.dumps([{"type": k, "detail": d} for k, d in found], ensure_ascii=False))
+    else:
+        for k, d in found:
+            warn(f"{k} : {d}")
+        if not found:
+            ok("Portées de skills : rien à signaler")
+    if found:
+        sys.exit(1)
+
+
+def cmd_skills_write(which, args):
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    if which not in ("list", "lint"):
+        require_base(repo, args)
+    {"list": skills_list, "lint": skills_lint, "adopt": skills_adopt, "add": skills_add, "move": skills_move, "archive": skills_archive, "rm": skills_rm, "sync": skills_sync, "detach": skills_detach, "restore": skills_restore}[which](repo, args)
+
+
+def cmd_skills(args):
+    """skills update : compare les skills du dépôt au modèle livré avec dotfiles. skills migrate : range par portée."""
+    if args and args[0] == "migrate":
+        return cmd_skills_migrate(args[1:])
+    if args and args[0] in ("list", "lint", "adopt", "add", "move", "archive", "rm", "sync", "detach", "restore"):
+        return cmd_skills_write(args[0], args[1:])
+    if args and args[0] in ("apply", "clean"):
+        repo = repo_path()
+        if not (repo / ".git").exists():
+            die("Dépôt de contexte absent → dotfiles brain init")
+        if args[0] == "apply":
+            apply_skills(repo, quiet=False)
+        else:
+            clean_skills(repo)
+        return
+    if not args or args[0] != "update":
+        die("Usage : dotfiles brain skills update [--yes] | migrate [--yes] | apply | clean | list [--json] [--projet X [--casquette C] | --ici] | lint [--json] | adopt [<nom>] | add <nom> | move <nom> | archive <nom> | rm <nom> | sync <nom> [--relu] [--ecraser] | sync --relier | detach <nom> | restore <nom>")
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    yes, interactive = "--yes" in args, sys.stdin.isatty()
+    changed = []
+    where = {e["name"]: e["dir"] for e in _CONTEXTE.skill_entries(repo)}
+    for src in template_skills():
+        name = src.parent.name
+        folder = where.get(name, f"skills/commun/{name}")
+        dest = repo / folder / "SKILL.md"
+        new = src.read_text()
+        old = dest.read_text(errors="replace") if dest.exists() else None
+        if old == new:
+            ok(f"{name} : à jour")
+            continue
+        if old is None:
+            print(f"  {name} : absente du dépôt")
+        else:
+            print(f"  {name} : différente du modèle")
+            for line in difflib.unified_diff(old.splitlines(), new.splitlines(), "dépôt", "modèle", lineterm="", n=1):
+                print(f"      {line}")
+        if yes or (interactive and input(f"  Remplacer {name} par la version du modèle ? [o/N] ").strip().lower() in ("o", "oui", "y", "yes")):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(new)
+            changed.append(folder)
+        else:
+            print("      (inchangée)")
+    if changed:
+        for f in changed:
+            if scan_text(f + "/SKILL.md", (repo / f / "SKILL.md").read_text()):
+                die(f"{f} : contenu suspect, abandon (rien commité)")
+        done, how = commit_paths(repo, "skills : mise à jour depuis le modèle dotfiles", changed)
+        (ok if done else warn)(f"{pl(len(changed), 'skill mise', 'skills mises')} à jour" + (f" ({how})" if done else f", commit impossible : {how}"))
+    elif not yes and not interactive:
+        print("  → relance avec --yes pour appliquer")
+
+
+def cmd_attach(args):
+    """Relie le dépôt local à un dépôt distant vide, puis le range dans le dossier du compte."""
+    if len(args) != 2:
+        die("Usage interne : attach <adresse> <nouveau dossier>")
+    remote, dest = args[0], Path(os.path.expanduser(args[1]))
+    repo = repo_path()
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    if has_remote(repo):
+        die("Le dépôt est déjà relié à un dépôt distant")
+    if dest.exists():
+        die(f"{dest} existe déjà : choisis un autre emplacement")
+    if git_out(repo, "status", "--porcelain"):
+        die("Modifications non commitées dans le dépôt de contexte : commite-les d'abord")
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        r = subprocess.run(["git", "ls-remote", remote], capture_output=True, text=True, env=env, timeout=30)
+    except subprocess.TimeoutExpired:
+        die(f"Dépôt distant injoignable (délai dépassé) : {remote}")
+    if r.returncode != 0:
+        die(f"Dépôt distant injoignable : {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+    if r.stdout.strip():
+        die("Ce dépôt distant contient déjà un historique : fusionne-le à la main avec le dépôt local, ou prends un dépôt vide")
+    branch = git_out(repo, "symbolic-ref", "--short", "HEAD") or "main"
+    drop_worktree(repo)
+    refs = [f"refs/heads/{branch}"] + git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/revue/").stdout.split()
+    git(repo, "remote", "add", "origin", remote)
+    try:
+        r = git(repo, "push", "--quiet", "-u", "origin", *refs, timeout=120)
+    except subprocess.TimeoutExpired:
+        r = None
+    if r is None or r.returncode != 0:
+        git(repo, "remote", "remove", "origin")
+        die("Push vers le dépôt distant impossible, rien n'a changé : " + ((r.stderr.strip().splitlines() or ["délai dépassé"])[-1] if r else "délai dépassé"))
+    ok(f"{pl(len(refs), 'branche poussée', 'branches poussées')} vers {remote}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(repo), str(dest))
+    git(dest, "worktree", "prune")
+    if git(dest, "config", "--local", "dotfiles.localidentity").stdout.strip() == "true":
+        for k in ("user.name", "user.email", "dotfiles.localidentity"):
+            git(dest, "config", "--local", "--unset", k)
+    ensure_links(dest, take_over=True)
+    ok(f"Dépôt déplacé dans {dest}")
+
+
+# ── Casquettes (ADR 0004 § 1) ────────────────────────────────────────────────
+# casquettes.toml, à la racine du dépôt de contexte. Éditeur ligne à ligne : les
+# commentaires et l'ordre écrits à la main sont gardés. Le dotfiles (bash) fournit
+# dans l'environnement ce qu'il sait de ce Mac : DOTFILES_ACCOUNTS (« nom<TAB>type »
+# par compte) et DOTFILES_CASQUETTE_HERE (casquette du dossier courant).
+CASQ_HEADER = """# Casquettes : rôles continus (ADR 0004 de dotfiles). Aucun secret ici.
+# Géré par les commandes `dotfiles casquette …` et `dotfiles set account <compte> casquette <nom>` ;
+# modifiable à la main.
+#
+# comptes     : noms de comptes dotfiles, de tout type ; un compte n'appartient qu'à une casquette.
+#               Les dossiers se déduisent des comptes git. Un compte cité nulle part relève de « commun ».
+# passerelle  : compte IA des agents, si la casquette en a plusieurs
+# connecteurs : noms déclarés dans acces/connecteurs.toml
+# symbole, couleur : son apparence (cockpit, invite, barre des menus), donnée à la création ;
+#               dotfiles set casquette <nom> symbole|couleur <valeur>
+# usage       : "sans-projet" pour ne pas noter le projet dans l'usage des skills (.usage/) ;
+#               dotfiles set casquette <nom> usage sans-projet|complet
+"""
+TABLE_RE = re.compile(r"^\s*\[")
+CASQ_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+GATEWAY_TYPES = ("litellm", "bedrock")
+
+
+def strip_comment(line):
+    """La ligne sans son commentaire (un # hors d'une chaîne)."""
+    quote = None
+    for i, c in enumerate(line):
+        if quote:
+            if c == "\\" and quote == '"':
+                continue
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "#":
+            return line[:i]
+    return line
+
+
+def toml_strings(text):
+    return re.findall(r'"([^"\\]*)"', text)
+
+
+def toml_list(values):
+    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
+
+
+class Casquettes:
+    def __init__(self, path):
+        self.path = path
+        self.lines = path.read_text().splitlines() if path.exists() else CASQ_HEADER.splitlines()
+
+    # Structure
+    def headers(self):
+        """[(nom ou None pour une autre table, n° de ligne)]"""
+        out = []
+        for i, line in enumerate(self.lines):
+            m = SECTION_RE.match(line)
+            if m:
+                out.append((m.group(1), i))
+            elif TABLE_RE.match(line):
+                out.append((None, i))
+        return out
+
+    def span(self, name):
+        """(ligne de l'en-tête, fin exclue) de la section, ou None."""
+        hs = self.headers()
+        for k, (n, i) in enumerate(hs):
+            if n == name:
+                end = hs[k + 1][1] if k + 1 < len(hs) else len(self.lines)
+                return i, end
+        return None
+
+    def key_span(self, name, key):
+        s = self.span(name)
+        if not s:
+            return None
+        start, end = s
+        rx = re.compile(r"^\s*" + key + r"\s*=")
+        for i in range(start + 1, end):
+            if rx.match(self.lines[i]):
+                j = i + 1
+                body = strip_comment(self.lines[i]).split("=", 1)[1].strip()
+                if body.startswith("[") and "]" not in body:
+                    while j < end and "]" not in strip_comment(self.lines[j]):
+                        j += 1
+                    j = min(j + 1, end)
+                return i, j
+        return None
+
+    def get(self, name, key):
+        ks = self.key_span(name, key)
+        if not ks:
+            return None
+        text = " ".join(strip_comment(x) for x in self.lines[ks[0]:ks[1]]).split("=", 1)[1]
+        vals = toml_strings(text)
+        return vals if text.strip().startswith("[") else (vals[0] if vals else "")
+
+    def names(self):
+        return [n for n, _ in self.headers() if n]
+
+    def data(self):
+        out = {}
+        for n in self.names():
+            out[n] = {"comptes": self.get(n, "comptes") or [],
+                      "passerelle": self.get(n, "passerelle") or "",
+                      "connecteurs": self.get(n, "connecteurs") or [],
+                      "symbole": self.get(n, "symbole") or "", "couleur": self.get(n, "couleur") or "",
+                      "usage": self.get(n, "usage") or ""}
+        return out
+
+    def identities(self):
+        """{nom: (symbole, couleur)} : déclarés, sinon donnés comme à la création (bibliothèque)."""
+        d = self.data()
+        return casq_identities([(n, c["symbole"], c["couleur"]) for n, c in d.items()])
+
+    # Écriture
+    def set(self, name, key, value):
+        """value : liste, chaîne, ou None pour retirer la clé."""
+        ks = self.key_span(name, key)
+        new = None if value is None else f"{key} = " + (toml_list(value) if isinstance(value, list) else f'"{value}"')
+        if ks:
+            i, j = ks
+            if new is not None and j - i == 1:
+                comment = self.lines[i][len(strip_comment(self.lines[i])):]
+                if comment:
+                    new = new + "   " + comment.strip()
+            self.lines[i:j] = [] if new is None else [new]
+            return
+        if new is None:
+            return
+        start, end = self.span(name)
+        last = start  # après la dernière clé de la section (pas après les commentaires de la suivante)
+        for k in ("comptes", "passerelle", "connecteurs", "symbole", "couleur", "usage"):
+            s = self.key_span(name, k)
+            if s:
+                last = max(last, s[1] - 1)
+        self.lines.insert(last + 1, new)
+
+    def add(self, name):
+        ident = casq_identities([(n, c["symbole"], c["couleur"]) for n, c in self.data().items()] + [(name, "", "")])[name]
+        while self.lines and not self.lines[-1].strip():
+            self.lines.pop()
+        self.lines += ["", f"[{name}]", "comptes = []", "connecteurs = []", f'symbole = "{ident[0]}"', f'couleur = "{ident[1]}"']
+        return ident
+
+    def remove(self, name):
+        start, end = self.span(name)
+        # Les commentaires juste avant la section suivante lui appartiennent
+        if end < len(self.lines):
+            while end - 1 > start and (self.lines[end - 1].strip().startswith("#") or not self.lines[end - 1].strip()):
+                end -= 1
+        del self.lines[start:end]
+        while start > 0 and start < len(self.lines) and not self.lines[start - 1].strip() and not self.lines[start].strip():
+            del self.lines[start]
+        while self.lines and not self.lines[-1].strip():
+            self.lines.pop()
+
+    def save(self):
+        self.path.write_text("\n".join(self.lines) + "\n")
+
+
+def local_accounts():
+    """{nom: type} des comptes de ce Mac (fournis par dotfiles)."""
+    out = {}
+    for line in os.environ.get("DOTFILES_ACCOUNTS", "").splitlines():
+        parts = line.split("\t")
+        if parts and parts[0]:
+            out[parts[0]] = parts[1] if len(parts) > 1 else ""
+    return out
+
+
+def casq_problems(data, accounts):
+    probs = []
+    owners = {}
+    for n, c in data.items():
+        for a in c["comptes"]:
+            owners.setdefault(a, []).append(n)
+            if a not in accounts:
+                probs.append(f"{n} cite le compte « {a} », absent de ce Mac (dotfiles account list)")
+        if c["passerelle"] and c["passerelle"] not in c["comptes"] and any(c["passerelle"] in d["comptes"] for m, d in data.items() if m != n):
+            probs.append(f"{n} : passerelle « {c['passerelle']} » est un compte d'une autre casquette")
+    for a, ns in owners.items():
+        if len(ns) > 1:
+            probs.append(f"Le compte « {a} » est cité par plusieurs casquettes : {', '.join(ns)} (un compte n'en a qu'une)")
+    return probs
+
+
+# Couleurs de la palette dans le terminal : les 16 couleurs ANSI (thème du terminal, ou habillage de dotfiles)
+CASQ_ANSI = {"bleu": "34", "violet": "35", "cyan-vif": "96", "laiton": "33", "bleu-vif": "94", "violet-vif": "95", "cyan": "36", "gris": "37"}
+
+
+def casq_label(name, ident):
+    """« ■ pro » coloré (sans couleur hors d'un terminal, comme le reste)."""
+    s, c = ident.get(name, ("○", "gris"))
+    return f"\033[{CASQ_ANSI.get(c, '37')};1m{s} {name}{Z}" if Z else f"{s} {name}"
+
+
+def casq_summary(repo):
+    cf = Casquettes(repo / CASQ_FILE)
+    data = cf.data()
+    ident = cf.identities()
+    accounts = local_accounts()
+    cited = {a for c in data.values() for a in c["comptes"]}
+    return {
+        "file": str(repo / CASQ_FILE),
+        "exists": (repo / CASQ_FILE).exists(),
+        "here": os.environ.get("DOTFILES_CASQUETTE_HERE", "") or "commun",
+        "casquettes": [{"name": n,
+                        "comptes": [{"name": a, "type": accounts.get(a, ""), "present": a in accounts} for a in c["comptes"]],
+                        "passerelle": c["passerelle"], "connecteurs": c["connecteurs"],
+                        "symbole": ident[n][0], "couleur": ident[n][1]} for n, c in data.items()],
+        "commun_symbole": ident["commun"][0], "commun_couleur": ident["commun"][1],
+        "commun": sorted(a for a in accounts if a not in cited),
+        "problems": casq_problems(data, accounts),
+    }
+
+
+def casq_commit(repo, message):
+    """Commit direct (c'est l'utilisateur qui agit) puis push ; hors ligne, le commit attend."""
+    r = git(repo, "add", CASQ_FILE)
+    if r.returncode == 0:
+        r = git(repo, "commit", "--quiet", "-m", f"casquettes : {message}", "--", CASQ_FILE)
+    if r.returncode != 0:
+        die(f"Commit impossible dans {repo} : {(r.stderr or r.stdout).strip()}")
+    if is_local(repo):
+        ok("Enregistré (dépôt local, sans remote)")
+        return
+    try:
+        r = git(repo, "push", "--quiet", timeout=SYNC_TIMEOUT * 2)
+        pushed = r.returncode == 0
+    except subprocess.TimeoutExpired:
+        pushed = False
+    if pushed:
+        ok("Enregistré et poussé : tes autres machines l'auront à leur prochaine synchronisation")
+    else:
+        warn("Enregistré, mais pas encore poussé (hors ligne ?) → dotfiles brain sync")
+
+
+CASQ_CONTENT = (("memoire/{c}", "archives/memoire/{c}"), ("skills/{c}", "archives/skills/{c}"), ("{c}", "archives/vault/{c}"))
+
+
+def casq_content(repo, name, mode):
+    """Ce que le dépôt de contexte garde d'une casquette, puis (mode) archivé ou retiré en un commit.
+    Les dossiers sont listés et confirmés par l'appelant (casquette quitter) : c'est le relu."""
+    check_casq_name(name)
+    dirs = [(s.format(c=name), d.format(c=name)) for s, d in CASQ_CONTENT
+            if (repo / s.format(c=name)).is_dir() and any(f.is_file() for f in (repo / s.format(c=name)).rglob("*"))]
+    if not mode:
+        for s, _ in dirs:
+            n = sum(1 for f in (repo / s).rglob("*") if f.is_file())
+            print(f"{s}/\t{n}")
+        return
+    if not dirs:
+        ok(f"Rien à {mode} pour {name} dans le dépôt de contexte")
+        return
+    if git_out(repo, "status", "--porcelain", "--untracked-files=no"):
+        die("Modifications non commitées dans le dépôt de contexte : commite-les d'abord")
+    base = default_branch(repo)
+    if git_out(repo, "symbolic-ref", "--short", "HEAD") != base:
+        die(f"Le dépôt de contexte n'est pas sur {base} : repasse dessus d'abord")
+    good, msg = sync(repo, quiet=True)
+    if not good:
+        warn(f"Dépôt non synchronisé ({msg}) : modification faite sur la version locale")
+    done = []
+    for s, d in dirs:
+        if mode == "archiver":
+            dest = d if not (repo / d).exists() else f"{d}-{today()}"
+            (repo / dest).parent.mkdir(parents=True, exist_ok=True)
+            r = git(repo, "mv", s, dest)
+            done.append(f"{s}/ → {dest}/")
+        else:
+            r = git(repo, "rm", "-r", "-q", "--", s)
+            done.append(f"{s}/ retiré")
+        if r.returncode != 0:
+            git(repo, "reset", "-q", "--hard", "HEAD")
+            die(f"Impossible de {mode} {s} : {(r.stderr or r.stdout).strip()}")
+    r = git(repo, "commit", "-q", "-m", f"casquette {name} quittée : contenu {'archivé' if mode == 'archiver' else 'retiré'}\n\n" + "\n".join(f"- {x}" for x in done))
+    if r.returncode != 0:
+        die(f"Commit impossible : {(r.stderr or r.stdout).strip()}")
+    for x in done:
+        ok(x)
+    if mode == "retirer":
+        print(f"  {D}Le contenu reste dans l'historique git du dépôt de contexte (git log) : à réécrire à part si une règle l'exige.{Z}")
+    if is_local(repo):
+        return
+    try:
+        pushed = git(repo, "push", "--quiet", timeout=SYNC_TIMEOUT * 2).returncode == 0
+    except subprocess.TimeoutExpired:
+        pushed = False
+    if pushed:
+        ok("Poussé : tes autres machines l'auront à leur prochaine synchronisation")
+    else:
+        warn("Commité, pas encore poussé (hors ligne ?) → dotfiles brain sync")
+
+
+def casq_edit(repo):
+    """Récupère d'abord les nouveautés, pour modifier la dernière version du fichier."""
+    if not (repo / ".git").exists():
+        die("Dépôt de contexte absent → dotfiles brain init")
+    good, msg = sync(repo, quiet=True)
+    if not good:
+        warn(f"Dépôt non synchronisé ({msg}) : modification faite sur la version locale")
+    return Casquettes(repo / CASQ_FILE)
+
+
+def check_casq_name(name):
+    if name == "commun":
+        die("« commun » est réservé : c'est ce qui n'appartient à aucune casquette")
+    if not CASQ_NAME_RE.match(name or ""):
+        die(f"Nom de casquette invalide : {name} (minuscules, chiffres et tirets, ex. pro, perso)")
+
+
+def cmd_casquette(args):
+    repo = repo_path()
+    sub = args[0] if args else "list"
+    rest = args[1:]
+    if sub in ("list", "ls"):
+        s = casq_summary(repo)
+        if "--json" in rest:
+            print(json.dumps(s, ensure_ascii=False))
+            return
+        if not s["casquettes"]:
+            print("  Aucune casquette → dotfiles casquette add <nom> (ex. pro, perso, une par client…)")
+        ident = {c["name"]: (c["symbole"], c["couleur"]) for c in s["casquettes"]}
+        ident["commun"] = (s["commun_symbole"], s["commun_couleur"])
+        width = max([len(c["name"]) for c in s["casquettes"]] + [6]) + 2
+        for c in s["casquettes"]:
+            comptes = ", ".join(a["name"] + ("" if a["present"] else f" {D}(absent de ce Mac){Z}") for a in c["comptes"]) or "-"
+            extra = []
+            if c["passerelle"]:
+                extra.append(f"passerelle : {c['passerelle']}")
+            if c["connecteurs"]:
+                extra.append("connecteurs : " + ", ".join(c["connecteurs"]))
+            mark = f"{G}›{Z}" if c["name"] == s["here"] else " "
+            print(f"  {mark} {casq_label(c['name'], ident)}{' ' * (width - len(c['name']))}{comptes}" + (f"  {D}{' · '.join(extra)}{Z}" if extra else ""))
+        mark = f"{G}›{Z}" if s["here"] == "commun" else " "
+        print(f"  {mark} {casq_label('commun', ident)}{' ' * (width - 6)}" + (", ".join(s["commun"]) or "-") + f"  {D}(comptes rattachés à aucune casquette){Z}")
+        print(f"  Dossier courant : {s['here']}")
+        for p in s["problems"]:
+            warn(p)
+        return
+    if sub == "check":
+        s = casq_summary(repo)
+        for p in s["problems"]:
+            warn(p)
+        if not s["problems"]:
+            ok(f"{pl(len(s['casquettes']), 'casquette', 'casquettes')}, cohérentes avec les comptes de ce Mac")
+        return
+    if sub == "add":
+        if len(rest) != 1:
+            die("Usage : dotfiles casquette add <nom>")
+        name = rest[0]
+        check_casq_name(name)
+        cf = casq_edit(repo)
+        if name in cf.names():
+            die(f"La casquette {name} existe déjà")
+        ident = cf.add(name)
+        cf.save()
+        ok(f"Casquette {casq_label(name, {name: ident})} ajoutée → rattache-lui des comptes : dotfiles set account <compte> casquette {name}")
+        print(f"  {D}Symbole et couleur : dotfiles set casquette {name} symbole|couleur <valeur>{Z}")
+        casq_commit(repo, f"ajout de {name}")
+        return
+    if sub in ("remove", "rm"):
+        if len(rest) != 1:
+            die("Usage : dotfiles casquette remove <nom>")
+        name = rest[0]
+        cf = casq_edit(repo)
+        if name not in cf.names():
+            die(f"Casquette inconnue : {name}")
+        held = cf.get(name, "comptes") or []
+        if held:
+            # Retirer la casquette rendrait ses comptes à commun : leurs jetons deviendraient
+            # lisibles depuis toutes les casquettes. On quitte une casquette compte par compte.
+            die(f"La casquette {name} porte encore des comptes ({', '.join(held)}) : ils passeraient à commun. "
+                f"Rattache-les ailleurs (dotfiles set account <compte> casquette <autre>), ou quitte-la : dotfiles casquette quitter {name}")
+        cf.remove(name)
+        cf.save()
+        ok(f"Casquette {name} retirée")
+        casq_commit(repo, f"retrait de {name}")
+        return
+    if sub == "forget":   # forget <casquette> <compte>… : comptes supprimés de ce Mac (casquette quitter)
+        if len(rest) < 2:
+            die("Usage : dotfiles-brain casquette forget <casquette> <compte>…")
+        name, accs = rest[0], rest[1:]
+        cf = casq_edit(repo)
+        if name not in cf.names():
+            die(f"Casquette inconnue : {name}")
+        cf.set(name, "comptes", [a for a in (cf.get(name, "comptes") or []) if a not in accs])
+        if cf.get(name, "passerelle") in accs:
+            cf.set(name, "passerelle", None)
+        cf.save()
+        ok(f"{', '.join(accs)} {'retiré' if len(accs) == 1 else 'retirés'} de la casquette {name}")
+        casq_commit(repo, f"{name} : {', '.join(accs)} {'retiré' if len(accs) == 1 else 'retirés'} (casquette quittée)")
+        return
+    if sub == "contenu":   # contenu <casquette> [archiver|retirer] : sans mode, liste seulement
+        if len(rest) not in (1, 2) or (len(rest) == 2 and rest[1] not in ("archiver", "retirer")):
+            die("Usage : dotfiles-brain casquette contenu <casquette> [archiver|retirer]")
+        casq_content(repo, rest[0], rest[1] if len(rest) == 2 else "")
+        return
+    if sub == "assign":   # assign <compte> <casquette | "" | commun>
+        if len(rest) != 2:
+            die('Usage : dotfiles set account <compte> casquette <nom> ("" = commun)')
+        acc, target = rest[0], rest[1] or "commun"
+        if acc not in local_accounts() and target != "commun":
+            die(f"Compte inconnu : {acc}")
+        cf = casq_edit(repo)
+        names = cf.names()
+        if target != "commun" and target not in names:
+            die(f"Casquette inconnue : {target} (dotfiles casquette list" + (")" if names else " ; aucune pour l'instant → dotfiles casquette add)"))
+        before = [n for n in names if acc in (cf.get(n, "comptes") or [])]
+        if before == ([] if target == "commun" else [target]):
+            ok(f"{acc} est déjà dans {target}")
+            return
+        for n in before:
+            if n != target:
+                cf.set(n, "comptes", [a for a in cf.get(n, "comptes") if a != acc])
+                if cf.get(n, "passerelle") == acc:
+                    cf.set(n, "passerelle", None)
+        if target != "commun" and target not in before:
+            cf.set(target, "comptes", (cf.get(target, "comptes") or []) + [acc])
+        cf.save()
+        ok(f"{acc} → {target}" + (f" (quitte {', '.join(n for n in before if n != target)})" if [n for n in before if n != target] else ""))
+        casq_commit(repo, f"{acc} → {target}")
+        return
+    if sub == "usage":   # usage <casquette> sans-projet|complet
+        if len(rest) != 2 or rest[1] not in ("sans-projet", "complet"):
+            die("Usage : dotfiles set casquette <nom> usage sans-projet|complet")
+        name, value = rest
+        cf = casq_edit(repo)
+        if name not in cf.names():
+            die(f"Casquette inconnue : {name}")
+        cf.set(name, "usage", "sans-projet" if value == "sans-projet" else None)
+        cf.save()
+        ok(f"{name} : l'usage des skills " + ("ne note plus le projet" if value == "sans-projet" else "note le projet (pour suggérer où ranger une skill)"))
+        casq_commit(repo, f"{name} : usage {value}")
+        return
+    if sub == "identite":   # identite <casquette> symbole|couleur <valeur>
+        if len(rest) != 3 or rest[1] not in ("symbole", "couleur"):
+            die("Usage : dotfiles set casquette <nom> symbole|couleur <valeur>")
+        name, key, value = rest
+        cf = casq_edit(repo)
+        if name not in cf.names():
+            die(f"Casquette inconnue : {name}" + (" (◆ commun garde son apparence)" if name == "commun" else ""))
+        ident = cf.identities()
+        if key == "symbole":
+            if value not in CASQ_SYMBOLS:
+                die(f"Symbole inconnu : {value} (au choix : {' '.join(CASQ_SYMBOLS)})")
+            other = next((n for n, (s, _) in ident.items() if s == value and n != name), None)
+            if other:
+                die(f"{value} est déjà le symbole de {other} : deux casquettes ne partagent jamais leur symbole")
+        elif value not in CASQ_COLORS:
+            die(f"Couleur inconnue : {value} (au choix : {', '.join(CASQ_COLORS)})")
+        # Le couple affiché est écrit en entier : il ne dépend plus de l'ordre du fichier
+        cf.set(name, "symbole", value if key == "symbole" else ident[name][0])
+        cf.set(name, "couleur", value if key == "couleur" else ident[name][1])
+        cf.save()
+        ok(f"{casq_label(name, cf.identities())}")
+        casq_commit(repo, f"{name} : {key} {value}")
+        return
+    if sub == "passerelle":   # passerelle <casquette> <compte | "">
+        if len(rest) != 2:
+            die("Usage : dotfiles set casquette <nom> passerelle <compte>")
+        name, acc = rest
+        cf = casq_edit(repo)
+        if name not in cf.names():
+            die(f"Casquette inconnue : {name}")
+        if acc:
+            # Un compte de la casquette, ou un compte commun (qu'aucune casquette ne cite) : un compte
+            # d'une autre casquette n'est jamais une passerelle ici
+            ailleurs = [n for n in cf.names() if n != name and acc in (cf.get(n, "comptes") or [])]
+            if ailleurs:
+                die(f"{acc} est un compte de {', '.join(ailleurs)}, pas de {name} → dotfiles set account {acc} casquette {name}")
+            t = local_accounts().get(acc)
+            if t and t not in GATEWAY_TYPES:
+                die(f"{acc} est un compte {t} : la passerelle est un compte LiteLLM ou Bedrock")
+        if (cf.get(name, "passerelle") or "") == acc:
+            ok(f"{name} : passerelle déjà {acc or '(aucune)'}")
+            return
+        cf.set(name, "passerelle", acc or None)
+        cf.save()
+        ok(f"{name} : passerelle = {acc or '(retirée)'}")
+        casq_commit(repo, f"passerelle de {name} : {acc or 'aucune'}")
+        return
+    die("Usage : dotfiles casquette list [--json] | add <nom> | remove <nom>")
+
+
+def option_repo(argv):
+    """--repo CHEMIN (ou --repo=CHEMIN) : lire un autre clone du dépôt de contexte (le cockpit
+    a le sien). Seulement pour les commandes de lecture ; renvoie les arguments restants."""
+    out, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--repo" or a.startswith("--repo="):
+            val = a.split("=", 1)[1] if "=" in a else (argv[i + 1] if i + 1 < len(argv) else "")
+            if not val:
+                die("--repo demande un chemin")
+            os.environ["DOTFILES_BRAIN_REPO"] = val
+            i += 1 if "=" in a else 2
+        else:
+            out.append(a)
+            i += 1
+    return out
+
+
+READ_COMMANDS = ("status", "compile", "lint", "check")
+
+
+def tokens_of(chars):
+    """Estimation : environ 3,5 caractères par token pour du français mêlé de code."""
+    return round(chars / 3.5)
+
+
+def cmd_contexte(args):
+    """Ce qu'une session charge dans ce dossier (#206) : consignes et mémoire chaude, fiche du projet, skills
+    (noms et descriptions), serveurs MCP. Lecture seule : rien n'est compilé ni écrit."""
+    repo = repo_path()
+    here = os.environ.get("DOTFILES_CASQUETTE_HERE", "") or "commun"
+    report = compile_all(repo, write=False)
+    r = report["casquettes"].get(here) or report["casquettes"].get("commun") or {}
+    memoire = r.get("total", 0) if not r.get("problems") else 0
+    proj = current_project(repo)
+    found = find_fiche(repo, here, proj) if proj else None
+    fiche = min(len(found[1]), FICHE_MAX) if found else 0
+    entries = _CONTEXTE.skill_entries(repo) + _CONTEXTE.project_skill_entries(repo)
+    eff, _ = _CONTEXTE.effective_skills(entries, proj, here if here != "commun" else "")
+    def desc(e):   # l'agent charge le nom et la description de chaque skill (en-tête de SKILL.md)
+        try:
+            return str(_CONTEXTE.parse_front((repo / e["dir"] / "SKILL.md").read_text(encoding="utf-8"))[0].get("description", ""))
+        except (OSError, UnicodeDecodeError, KeyError):
+            return ""
+    skills = sum(len(e["name"]) + len(desc(e)) for e in eff)
+    s = casq_summary(repo)
+    mine = next((c for c in s["casquettes"] if c["name"] == here), None)
+    commun_c = next((c for c in s["casquettes"] if c["name"] == "commun"), None)
+    mcp = {"casquette": (mine or {}).get("connecteurs", []) if here != "commun" else [], "commun": (commun_c or {}).get("connecteurs", [])}
+    try:
+        globaux = sorted((json.loads((HOME / ".claude.json").read_text()).get("mcpServers") or {}).keys())
+    except (OSError, ValueError, AttributeError):
+        globaux = []
+    last = (load_state().get("review") or {}).get("last") or {}
+    out = {"casquette": here, "projet": proj, "budget": BUDGET,
+           "memoire": memoire, "fiche": fiche, "skills": {"nombre": len(eff), "caracteres": skills},
+           "tokens": tokens_of(memoire + fiche + skills), "mcp": mcp, "mcp_globaux": globaux,
+           "revue": {"caracteres": last.get("caracteres"), "quand": last.get("quand", "")[:10],
+                     **{k: last[k] for k in ("cout_usd", "entree", "sortie", "cache") if k in last}} if last.get("caracteres") else None,
+           "revues_du_mois": ledger_month()}
+    if "--json" in args:
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    nf = lambda n: f"{n:,}".replace(",", " ")
+    print(f"  Ce qu'une session charge ici  {D}casquette {here}{f', projet {proj}' if proj else ''}{Z}\n")
+    print(f"    Consignes et mémoire chaude  {nf(memoire):>7} car.  {D}≈ {nf(tokens_of(memoire))} tokens · {round(100 * memoire / BUDGET)} % du budget de {nf(BUDGET)}{Z}")
+    print(f"    Fiche du projet              {nf(fiche):>7} car.  {D}≈ {nf(tokens_of(fiche))} tokens{' · aucune fiche' if proj and not found else ''}{Z}")
+    print(f"    Skills ({len(eff)})                {nf(skills):>7} car.  {D}≈ {nf(tokens_of(skills))} tokens (noms et descriptions){Z}")
+    print(f"    dotfiles en tout             {D}≈ {nf(out['tokens'])} tokens{Z}")
+    noms = [f"{here} : {', '.join(mcp['casquette'])}"] if mcp["casquette"] else []
+    noms += [f"commun : {', '.join(mcp['commun'])}"] if mcp["commun"] else []
+    n = len(mcp["casquette"]) + len(mcp["commun"])
+    print(f"\n    Serveurs MCP : {n}{' (' + ' ; '.join(noms) + ')' if noms else ''}{f' + {len(globaux)} dans ~/.claude.json' if globaux else ''}")
+    if n or globaux:
+        print(f"      {D}Leurs définitions d'outils pèsent souvent plus que tout le reste : /context dans Claude Code les mesure.{Z}")
+    if out["revue"]:
+        rv = out["revue"]
+        print(f"\n    Dernière revue : {nf(rv['caracteres'])} car. envoyés au modèle  {D}≈ {nf(tokens_of(rv['caracteres']))} tokens, le {rv['quand']}{Z}")
+        if "entree" in rv:
+            print(f"      {D}Consommé : {nf(rv['entree'])} tokens en entrée, {nf(rv.get('sortie', 0))} en sortie, {nf(rv.get('cache', 0))} en cache"
+                  f"{' · ' + usd(rv['cout_usd']) if rv.get('cout_usd') else ''}{Z}")
+    if out["revues_du_mois"]:
+        print(f"\n    Revues de ce mois sur ce Mac  {D}(coût estimé par l'outil, au tarif public du modèle ; ta facture LiteLLM ou AWS fait foi){Z}")
+        for c, m in sorted(out["revues_du_mois"].items()):
+            cout = usd(m["cout_usd"]) if m["cout_usd"] else "coût inconnu"
+            extra = f" ({m['sans_cout']} sans coût connu)" if m["cout_usd"] and m["sans_cout"] else ""
+            print(f"      {c:<14} {pl(m['revues'], 'revue', 'revues'):>10}  {cout}{extra}  {D}{nf(m['entree'] + m['sortie'])} tokens{Z}")
+
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    if cmd in READ_COMMANDS:
+        argv = [cmd] + option_repo(argv[1:])
+    elif any(a == "--repo" or a.startswith("--repo=") for a in argv[1:]):
+        die(f"--repo n'est accepté que par {', '.join(READ_COMMANDS)}")
+    if cmd != "hook" and _CONTEXTE_ERREUR:
+        die(f"Bibliothèque de contenu absente ou illisible ({_CONTEXTE_ERREUR}) → dotfiles update")
+    if cmd == "casquette":
+        cmd_casquette(argv[1:])
+        return
+    if cmd == "ici":   # pour dotfiles ici (#215) : casquette, apparence, connecteurs et fiche du dossier courant, en JSON
+        repo = repo_path()
+        s = casq_summary(repo)
+        here = s["here"]
+        mine = next((c for c in s["casquettes"] if c["name"] == here), None)
+        proj = current_project(repo)
+        found = find_fiche(repo, here, proj) if proj else None
+        print(json.dumps({"casquette": here, "symbole": mine["symbole"] if mine else s["commun_symbole"],
+                          "couleur": mine["couleur"] if mine else s["commun_couleur"],
+                          "connecteurs": mine["connecteurs"] if mine else [], "projet": proj,
+                          "fiche": str(found[0]) if found else ""}, ensure_ascii=False))
+        return
+    if cmd == "init":
+        cmd_init()
+    elif cmd == "uninstall":
+        cmd_uninstall()
+    elif cmd == "sync":
+        cmd_sync()
+    elif cmd == "refresh":
+        cmd_refresh()
+    elif cmd == "hook":
+        cmd_hook(argv[1] if len(argv) > 1 else "", argv[2:])
+    elif cmd == "status":
+        cmd_status(argv[1:])
+    elif cmd == "contexte":
+        cmd_contexte(argv[1:])
+    elif cmd == "review":
+        cmd_review(argv[1:])
+    elif cmd == "curate":
+        cmd_curate(argv[1:])
+    elif cmd == "compile":
+        cmd_compile(argv[1:])
+    elif cmd == "lint":
+        cmd_lint(argv[1:])
+    elif cmd == "check":
+        cmd_check(argv[1:])
+    elif cmd == "merge":
+        cmd_merge(argv[1:])
+    elif cmd == "scaffold":
+        cmd_scaffold(argv[1:])
+    elif cmd == "skills":
+        cmd_skills(argv[1:])
+    elif cmd == "attach":
+        cmd_attach(argv[1:])
+    else:
+        die("Usage : dotfiles brain status [--json] | contexte [--json] | sync | init | scaffold | merge [branche] | remote <adresse> | skills update|migrate|apply|clean|list|adopt|add|move|archive|rm | refresh | compile [casquette] | lint [--json] | check | review | curate  (lecture : --repo CHEMIN)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

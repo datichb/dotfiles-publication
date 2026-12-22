@@ -1,0 +1,8 @@
+#!/bin/bash
+# Faux defaults : read / write / delete d'une valeur texte, dans $HOME/.mock-defaults/
+d="$HOME/.mock-defaults"; mkdir -p "$d"; f="$d/$2.$3"
+case "$1" in
+  read) [ -f "$f" ] && cat "$f" || { echo "The domain/default pair of ($2, $3) does not exist" >&2; exit 1; } ;;
+  write) printf '%s\n' "${!#}" > "$f" ;;   # valeur = dernier argument (après -bool, -int…)
+  delete) rm -f "$f" ;;
+esac

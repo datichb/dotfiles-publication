@@ -1,0 +1,59 @@
+#!/bin/bash
+[ -z "${MOCK_CALLS:-}" ] || echo "trousseau ${1:-}" >> "$MOCK_CALLS"   # TIMING=1 : compte les appels
+# Faux `security` macOS pour les tests. Comme le vrai : une entrée est identifiée
+# par (service, compte) ; find/delete par service seul prennent la PLUS ANCIENNE.
+# Un dossier par trousseau (work-secrets à la racine de ~/.mock-kc, les autres
+# dans un sous-dossier) ; un trousseau verrouillé refuse lecture et écriture.
+root="$HOME/.mock-kc"; mkdir -p "$root"
+printf '%s\n' "$*" >> "$root/.argv"   # ce que verrait la liste des processus
+kcdir() { case "$1" in ""|work-secrets.keychain-db) printf '%s' "$root" ;; *) printf '%s/%s' "$root" "$1" ;; esac; }
+locked() { [ -f "$root/.locked-${1:-work-secrets.keychain-db}" ]; }
+oldest() { ls -1 "$db" 2>/dev/null | grep -F -- "$(printf '%s' "$1" | tr ':' '_')@@" | sort | head -1; }
+run() {
+  cmd="$1"; shift
+  kc=""; case "${!#}" in *.keychain-db|*.keychain) kc="${!#}" ;; esac
+  db="$(kcdir "$kc")"; mkdir -p "$db"
+  case "$cmd" in
+    create-keychain) mkdir -p "$HOME/Library/Keychains"; touch "$HOME/Library/Keychains/${!#}" ;;
+    delete-keychain) rm -f "$HOME/Library/Keychains/${!#}"; rm -rf "$db" ;;
+    list-keychains) : ;;
+    set-keychain-settings) t=""; while [ $# -gt 0 ]; do case "$1" in -t) t="$2"; shift 2;; *) shift;; esac; done
+                           printf '%s' "$t" > "$root/.timeout-${kc:-work-secrets.keychain-db}" ;;
+    show-keychain-info) echo "Keychain \"$kc\" lock-on-sleep timeout=$(cat "$root/.timeout-${kc:-work-secrets.keychain-db}" 2>/dev/null || echo 3600)s" >&2 ;;
+    lock-keychain)   touch "$root/.locked-${kc:-work-secrets.keychain-db}" ;;
+    unlock-keychain) rm -f "$root/.locked-${kc:-work-secrets.keychain-db}" ;;
+    add-generic-password)
+      locked "$kc" && { echo "User interaction is not allowed." >&2; exit 36; }
+      a="" s="" w="" upd=0 trust=none
+      while [ $# -gt 1 ]; do case "$1" in -a) a="$2"; shift 2;; -s) s="$2"; shift 2;; -w) w="$2"; shift 2;; -T) trust="$2"; shift 2;; -U) upd=1; shift;; *) shift;; esac; done
+      key="$(printf '%s' "$s" | tr ':' '_')@@$a"
+      existing="$(ls -1 "$db" | grep -F -- "$key" | head -1)"
+      # Comme le vrai : sans -U, une entrée existante est une erreur
+      [ -n "$existing" ] && [ $upd = 0 ] && { echo "The specified item already exists in the keychain." >&2; exit 45; }
+      f="${existing:-$(date +%s%N)-$key}"
+      printf '%s' "$w" > "$db/$f"
+      # Droits d'accès : -T "" (aucune application de confiance) = confirmation à chaque lecture ; sinon on ne change rien à une mise à jour (-U)
+      if [ "$trust" = "" ]; then touch "$db/.confirm-$f"; elif [ -z "$existing" ]; then rm -f "$db/.confirm-$f"; fi ;;
+    find-generic-password)
+      s="" a="" want=0; for x in "$@"; do case "$x" in -w|-g) want=1;; esac; done
+      # Comme le vrai : seules les données (-w, -g) exigent un trousseau déverrouillé, pas les attributs
+      [ $want = 1 ] && locked "$kc" && { echo "User interaction is not allowed." >&2; exit 36; }
+      while [ $# -gt 0 ]; do case "$1" in -s) s="$2"; shift 2;; -a) a="$2"; shift 2;; *) shift;; esac; done
+      if [ -n "$a" ]; then f="$(ls -1 "$db" | grep -F -- "$(printf '%s' "$s" | tr ':' '_')@@$a" | grep -E "@@${a}\$" | head -1)"
+      else f="$(oldest "$s")"; fi
+      [ -n "$f" ] || { echo "not found" >&2; exit 44; }
+      # Entrée « confirmation » : macOS demande à chaque lecture (refus simulé par MOCK_KC_DENY)
+      if [ $want = 1 ] && [ -e "$db/.confirm-$f" ]; then echo "$s" >> "$root/.reads-confirm"; [ -z "${MOCK_KC_DENY:-}" ] || { echo "User canceled the operation." >&2; exit 128; }; fi
+      if [ $want = 1 ]; then cat "$db/$f"; echo; fi ;;
+    delete-generic-password)
+      locked "$kc" && exit 36
+      s=""; while [ $# -gt 0 ]; do case "$1" in -s) s="$2"; shift 2;; *) shift;; esac; done
+      f="$(oldest "$s")"; [ -n "$f" ] || exit 44; rm -f "$db/$f" "$db/.confirm-$f" ;;
+    *) echo "mock security: $cmd non géré" >&2; exit 1 ;;
+  esac
+}
+if [ "$1" = -i ]; then
+  while IFS= read -r line; do eval "set -- $line"; ( run "$@" ) || exit $?; done
+else
+  run "$@"
+fi

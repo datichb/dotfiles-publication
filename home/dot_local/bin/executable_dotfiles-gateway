@@ -1,0 +1,60 @@
+#!/bin/bash
+# dotfiles-gateway OUTIL [--launch] — le compte IA (LiteLLM ou Bedrock) que l'outil doit
+# utiliser dans le dossier courant, ou un refus (code 1, raison sur stderr).
+# Appelé par les fonctions claude() et opencode() au lancement. OUTIL : claude-code | opencode.
+#   sans option : le nom du compte
+#   --launch    : une ligne, champs séparés par le caractère 0x1f :
+#                 type  compte  config(JSON)  région(Bedrock)  modèle
+#                 config : réglages à passer à claude (--settings), ou configuration
+#                 en ligne d'opencode (OPENCODE_CONFIG_CONTENT)
+. "${DOTFILES_LIB:-$HOME/.local/lib/dotfiles}/common.sh"
+case "${1:-}" in claude-code|claude_code|opencode) ;; *) echo "Usage : dotfiles-gateway claude-code|opencode [--launch]" >&2; exit 2 ;; esac
+tool="${1//-/_}"
+acct="$(gateway_resolve "$tool")" || exit 1
+[ "${2:-}" = --launch ] || { printf '%s\n' "$acct"; exit 0; }
+
+US="$(printf '\037')"
+IFS="$US" read -r type c3 c4 c5 c6 < <(awk -F'\t' -v n="$acct" '$1 == n && ($2 == "litellm" || $2 == "bedrock") { print $2 "\037" $3 "\037" $4 "\037" $5 "\037" $6; exit }' "$DOTFILES_ACCOUNTS_TSV")
+[ -n "$type" ] || { echo "Compte « $acct » absent de accounts.tsv (dotfiles apply)" >&2; exit 1; }
+# Ligne de l'outil : profile account model region models small_model input_limit cache
+trow="$(toml_tools | awk -F'\t' -v k="$tool" '$1 == k { print $3 "\037" $4 "\037" $5 "\037" $7 "\037" $8 "\037" $9; exit }')"
+IFS="$US" read -r t_acct t_model t_region t_small t_limit t_cache <<<"$trow"
+settings=""; region=""; model=""
+case "$type" in
+  litellm)
+    case "$c3" in *\"*|*\\*) echo "Adresse du compte « $acct » refusée" >&2; exit 1 ;; esac
+    model="$c5"
+    if [ "$tool" = opencode ]; then
+      [ -n "$c4" ] || { echo "Compte « $acct » sans modèles : dotfiles set account $acct models …" >&2; exit 1; }
+      id=litellm; [ "$acct" = "$(gateway_global_account "$t_acct")" ] || id="litellm-$acct"
+      case "$t_limit" in *[!0-9]*) t_limit="" ;; esac
+      [ "$t_cache" = on ] || t_cache=""
+      if is_local_url "$c3" && { [ -n "$t_small" ] || [ -n "$t_cache" ]; }; then
+        echo "⚠ $acct est un serveur local : small_model et cache n'y servent pas, ignorés" >&2
+      fi
+      settings="$(opencode_config_json "$id" "$c3" "$c4" "$model" "$t_small" "$t_limit" "$t_cache" "$c6")" || exit 1
+    else
+      settings="$(printf '{"apiKeyHelper":"~/.local/bin/dotfiles-api-key %s","env":{"ANTHROPIC_BASE_URL":"%s"}}' "$acct" "$c3")"
+    fi ;;
+  bedrock)
+    region="$c3"
+    # région et modèle de l'outil, quand le compte est celui qui lui est configuré
+    if [ "$t_acct" = "$acct" ]; then model="$t_model"; [ -z "$t_region" ] || region="$t_region"; fi
+    [ -n "$region" ] || region="eu-west-3"
+    if [ "$tool" = opencode ]; then
+      settings='{}'
+      case "$model" in ''|amazon-bedrock/*) ;; *) model="amazon-bedrock/$model" ;; esac
+      case "$t_small" in ''|amazon-bedrock/*) ;; *) t_small="amazon-bedrock/$t_small" ;; esac
+      if [ "$t_acct" = "$acct" ]; then
+        settings="$(jq -nc --arg m "$model" --arg s "$t_small" '(if $m == "" then {} else {model: $m} end) + (if $s == "" then {} else {agents: {explore: {model: $s}}} end)')"
+      fi
+    fi ;;
+esac
+valid_model "${model#amazon-bedrock/}" || model=""
+# Serveur local arrêté : le dire tout de suite, avec la commande qui le lance (ADR 0018)
+if [ "$type" = litellm ] && is_local_url "$c3" && ! curl -s -o /dev/null --max-time 1 "${c3%/}/v1/models" 2>/dev/null; then
+  case "$c3" in *:11434*) how="ollama serve" ;; *:1234*) how="lms server start, ou LM Studio" ;; *) how="ton serveur de modèles" ;; esac
+  echo "⚠ Le serveur local $c3 ne répond pas : lance-le ($how)" >&2
+fi
+[ "$type" != bedrock ] || valid_region "$region" || { echo "Région invalide : $region" >&2; exit 1; }
+printf '%s\n' "$type$US$acct$US$settings$US$region$US$model"

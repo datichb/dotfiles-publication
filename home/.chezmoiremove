@@ -1,0 +1,3 @@
+# Fichiers retirés des Macs déjà installés (chemins relatifs au dossier personnel)
+# Ancien nom de dotfiles-git-credential, joignable par « git credential-secret » (#44)
+.local/bin/git-credential-secret

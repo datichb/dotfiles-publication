@@ -1,0 +1,3 @@
+#!/bin/bash
+# Faux launchctl : note chaque appel dans $HOME/.mock-launchctl.log
+echo "$*" >> "$HOME/.mock-launchctl.log"

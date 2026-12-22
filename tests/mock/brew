@@ -1,0 +1,113 @@
+#!/bin/bash
+[ -z "${MOCK_CALLS:-}" ] || echo "brew ${1:-}" >> "$MOCK_CALLS"   # TIMING=1 : compte les appels
+# Faux Homebrew. État dans $HOME/.mock-brew/{formula,cask}/<nom> :
+# contenu « request » (installé à la demande) ou « dep » (tiré en dépendance).
+# Registre : formules et casks connus, avec leurs dépendances.
+st="$HOME/.mock-brew"; mkdir -p "$st/formula" "$st/cask"
+
+# Registre : DEPS = dépendances de la formule (code 1 si inconnue). Sans sous-shell.
+registry_formula() {
+  case "$1" in
+    ffmpeg)  DEPS="lame x264" ;;
+    sox)     DEPS="lame" ;;
+    wget|htop|ripgrep|lame|x264|docker|tap/perso/outil|opencode) DEPS="" ;;
+    git|chezmoi|jq|gh|glab|gitleaks|gnupg|git-delta|age|mise|starship|fzf|zoxide|zsh-autosuggestions|zsh-fast-syntax-highlighting) DEPS="" ;;
+    *) return 1 ;;
+  esac
+}
+registry_cask() { case "$1" in firefox|docker|swiftbar|claude-code) return 0 ;; *) return 1 ;; esac; }
+key() { printf '%s' "${1//\//_}"; }      # nom de fichier sûr
+unkey() { printf '%s' "${1//_//}"; }
+
+install_formula() { # nom mode
+  local f="$st/formula/$(key "$1")" d
+  if [ -f "$f" ]; then [ "$2" = request ] && echo request > "$f"; return 0; fi
+  registry_formula "$1"; for d in $DEPS; do install_formula "$d" dep; done
+  echo "$2" > "$f"
+}
+# Une ligne par formule installée : « nom mode requis-par-une-autre(0/1) »
+inventory() {
+  local f n m all="" needed=" "
+  for f in "$st/formula"/*; do
+    [ -e "$f" ] || continue
+    n="${f##*/}"; n="${n//_//}"; read -r m < "$f"; all="$all$n $m
+"
+    registry_formula "$n" && needed="$needed$DEPS "
+  done
+  printf '%s' "$all" | while read -r n m; do
+    [ -n "$n" ] || continue
+    case "$needed" in *" $n "*) echo "$n $m 1" ;; *) echo "$n $m 0" ;; esac
+  done
+}
+dependents() { # formules installées qui dépendent de $1
+  local f n
+  for f in "$st/formula"/*; do
+    [ -e "$f" ] || continue
+    n="${f##*/}"; n="${n//_//}"
+    registry_formula "$n" && case " $DEPS " in *" $1 "*) echo "$n" ;; esac
+  done
+}
+orphans() { inventory | awk '$2 == "dep" && $3 == 0 { print $1 }'; }
+
+cask=0; dry=0; args=()
+cmd="$1"; shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cask) cask=1 ;;
+    --formula) cask=0 ;;
+    --dry-run|-n) dry=1 ;;
+    --file) args+=("$2"); shift ;;
+    -*) ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+
+case "$cmd" in
+  info)
+    if [ $cask = 1 ]; then registry_cask "${args[0]}"; else registry_formula "${args[0]}"; fi ;;
+  install)
+    for n in "${args[@]}"; do
+      if [ $cask = 1 ]; then registry_cask "$n" || { echo "Error: Cask '$n' is unavailable" >&2; exit 1; }; echo request > "$st/cask/$(key "$n")"
+      else registry_formula "$n" || { echo "Error: No formula '$n'" >&2; exit 1; }; install_formula "$n" request; fi
+    done ;;
+  uninstall)
+    for n in "${args[@]}"; do
+      if [ $cask = 1 ]; then rm -f "$st/cask/$(key "$n")" || exit 1
+      else
+        [ -f "$st/formula/$(key "$n")" ] || { echo "Error: No such keg: $n" >&2; exit 1; }
+        req="$(dependents "$n" | tr '\n' ' ')"
+        [ -z "$req" ] || { echo "Error: Refusing to uninstall $n because it is required by $req" >&2; exit 1; }
+        rm -f "$st/formula/$(key "$n")"
+      fi
+    done ;;
+  autoremove)
+    o="$(orphans)"; [ -n "$o" ] || exit 0
+    if [ $dry = 1 ]; then echo "==> Would autoremove $(printf '%s\n' "$o" | wc -l | tr -d ' ') unneeded formulae:"; printf '%s\n' "$o"
+    else
+      while [ -n "$o" ]; do for n in $o; do rm -f "$st/formula/$(key "$n")"; done; o="$(orphans)"; done
+      echo "==> Autoremoving unneeded formulae"
+    fi ;;
+  leaves) inventory | awk '$2 == "request" && $3 == 0 { print $1 }' ;;
+  list)
+    if [ ${#args[@]} -gt 0 ]; then   # list --versions NOM : code 0 si installé
+      if [ $cask = 1 ]; then [ -f "$st/cask/$(key "${args[0]}")" ]; else [ -f "$st/formula/$(key "${args[0]}")" ]; fi
+      exit
+    fi
+    d=formula; [ $cask = 1 ] && d=cask
+    for f in "$st/$d"/*; do [ -e "$f" ] || continue; unkey "$(basename "$f")"; echo; done | sed 's#.*/##' ;;
+  bundle)
+    file="${args[${#args[@]}-1]}"
+    awk -F'"' '/^[ \t]*(brew|cask)[ \t]/ { split($0, a, /[ \t]+/); print a[1] "\t" $2 }' "$file" |
+    while IFS="$(printf '\t')" read -r kind n; do
+      if [ "$kind" = cask ]; then "$0" install --cask "$n"; else "$0" install "$n"; fi || exit 1
+    done ;;
+  upgrade) printf '%s\n' "${args[@]}" >> "$st/upgrades" ;;
+  tab) for n in "${args[@]}"; do [ -f "$st/formula/$(key "$n")" ] && echo request > "$st/formula/$(key "$n")"; done ;;
+  --prefix) echo /opt/homebrew ;;
+  update) : ;;
+  outdated) [ -f "$st/outdated" ] && cat "$st/outdated"; exit 0 ;;
+  cleanup)  [ $dry = 0 ] && { rm -f "$st/cleanup"; exit 0; }
+            [ -f "$st/cleanup" ] && echo "==> This operation would free approximately $(cat "$st/cleanup") of disk space."; exit 0 ;;
+  *) echo "mock brew: $cmd" >&2; exit 1 ;;
+esac

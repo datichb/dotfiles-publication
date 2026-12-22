@@ -1,0 +1,14 @@
+#!/bin/bash
+# Faux age : « chiffre » en base64 entre les en-têtes armure, note chaque appel ; la phrase de passe
+# n'est pas demandée (le vrai age la lit sur le terminal). AGE_MOCK_FAIL=1 : refus (mauvaise phrase).
+echo "$*" >> "$HOME/.mock-age.log"
+[ -z "${AGE_MOCK_FAIL:-}" ] || { echo "age: error: incorrect passphrase" >&2; exit 1; }
+dec=0 out="" in=""
+while [ $# -gt 0 ]; do
+  case "$1" in -d) dec=1 ;; -p|-a) ;; -o) out="$2"; shift ;; *) in="$1" ;; esac; shift
+done
+if [ $dec = 1 ]; then
+  sed '1d;$d' "$in" | base64 -d > "$out"
+else
+  { echo "-----BEGIN AGE ENCRYPTED FILE-----"; base64 < "$in"; echo "-----END AGE ENCRYPTED FILE-----"; } > "$out"
+fi

@@ -1,0 +1,31 @@
+#!/bin/bash
+# Faux npm : cache et paquets globaux ($HOME/.mock-npm-global, un nom par ligne).
+# « npm ci --ignore-scripts » (interface du cockpit) : exige le drapeau et un fichier verrou,
+# puis installe un faux esbuild qui écrit un bundle factice.
+if [ "$1" = ci ]; then
+  case " $* " in *" --ignore-scripts "*) ;; *) echo "mock npm: ci sans --ignore-scripts" >&2; exit 1 ;; esac
+  # mise refuse le package.json d'un dossier qu'il ne connaît pas (régression : compilation échouée sur macOS)
+  case ":${MISE_TRUSTED_CONFIG_PATHS:-}:" in *":$(pwd -P):"*) ;; *) echo "mise ERROR Config files in $(pwd -P)/package.json are not trusted." >&2; exit 1 ;; esac
+  [ -f package-lock.json ] || { echo "mock npm: pas de package-lock.json" >&2; exit 1; }
+  echo "$*" >> "$HOME/.mock-npm-ci.log"
+  mkdir -p node_modules/.bin
+  cat > node_modules/.bin/esbuild <<'ESB'
+#!/bin/bash
+for a in "$@"; do case "$a" in --outfile=*) out="${a#--outfile=}" ;; esac; done
+mkdir -p "$(dirname "$out")"; echo 'console.log("cockpit factice")' > "$out"
+ESB
+  chmod +x node_modules/.bin/esbuild
+  exit 0
+fi
+g="$HOME/.mock-npm-global"; touch "$g"
+case "$1 $2" in
+  "cache clean") rm -rf "$HOME/.npm/_cacache" ;;
+  "ls -g") jq -Rn '{dependencies: ([inputs | select(length > 0) | {key: ., value: {}}] | from_entries)}' < "$g" ;;
+  "prefix -g")   # dossier de paquets globaux reconstruit depuis la liste (dont npm lui-même, comme le vrai)
+    p="$HOME/.mock-npm-prefix"; rm -rf "$p/lib/node_modules"; mkdir -p "$p/lib/node_modules/npm"
+    while IFS= read -r n; do [ -n "$n" ] && mkdir -p "$p/lib/node_modules/$n"; done < "$g"
+    echo "$p" ;;
+  "install -g"|"i -g") echo "$3" >> "$g" ;;
+  "uninstall -g") grep -vxF "$3" "$g" > "$g.t"; mv "$g.t" "$g" ;;
+  *) echo "mock npm: $*" >&2; exit 1 ;;
+esac

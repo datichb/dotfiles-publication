@@ -1,0 +1,5 @@
+# ~/.zshenv — géré par chezmoi. Lu par tous les zsh, avant /etc/zshrc.
+# Désactive la sauvegarde/restauration de session de Terminal.app (« Restored
+# session ») : elle recopie l'historique à chaque ouverture et fermeture de shell,
+# ce qui est lent, et fait doublon avec l'historique partagé de ~/.zshrc.
+export SHELL_SESSIONS_DISABLE=1

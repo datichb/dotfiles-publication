@@ -1,0 +1,42 @@
+#!/bin/bash
+[ -z "${MOCK_CALLS:-}" ] || echo "mise ${1:-}" >> "$MOCK_CALLS"   # TIMING=1 : compte les appels
+# Faux mise : seuls les outils des backends npm, pypi (alias pipx) et cargo sont suivis,
+# dans $HOME/.mock-mise/installed (une ligne « backend:nom »). Le reste réussit sans rien faire.
+st="$HOME/.mock-mise"; db="$st/installed"; mkdir -p "$st"; touch "$db"
+known() { case "$1" in npm:prettier|npm:typescript|npm:@biomejs/biome|npm:cowsay|pypi:black|pypi:ruff|cargo:tokei) return 0 ;; *) return 1 ;; esac; }
+norm() { case "$1" in pipx:*) printf 'pypi:%s' "${1#pipx:}" ;; *) printf '%s' "$1" ;; esac; }
+add() { local t; t="$(norm "$1")"; known "$t" || { echo "mise ERROR: $t not found" >&2; return 1; }; grep -qxF "$t" "$db" || echo "$t" >> "$db"; }
+cmd="$1"; shift
+case "$cmd" in
+  use)
+    if [ "${1:-}" = --path ]; then   # mise use --path FICHIER outils… : écrit dans ce fichier (projet)
+      f="$2"; shift 2; grep -q '^\[tools\]' "$f" 2>/dev/null || echo "[tools]" >> "$f"
+      for t in "$@"; do printf '"%s" = "%s"\n' "${t%@*}" "$( [ "${t#*@}" = "$t" ] && echo latest || echo "${t#*@}")" >> "$f"; done
+      exit 0
+    fi
+    tools=(); for a in "$@"; do case "$a" in -*) ;; *) tools+=("$a") ;; esac; done
+    for t in "${tools[@]}"; do add "$t" || exit 1; done ;;
+  exec) [ "${1:-}" = -- ] && shift; exec "$@" ;;
+  which) [ "${1:-}" != node ] || [ ! -f "$HOME/.mock-mise/no-node" ] || exit 1 ;;
+  install)
+    tools=(); for a in "$@"; do case "$a" in -*) ;; *) tools+=("$a") ;; esac; done
+    if [ ${#tools[@]} -eq 0 ]; then   # sans argument : tout ce que déclarent les fichiers de config
+      for f in "$HOME"/.config/mise/conf.d/*.toml; do
+        [ -f "$f" ] || continue
+        sed -nE 's/^"((npm|pypi|pipx|cargo):[^"]*)".*/\1/p' "$f"
+      done | while IFS= read -r t; do add "$t" || exit 1; done
+    else
+      for t in "${tools[@]}"; do add "$t" || exit 1; done
+    fi ;;
+  uninstall)
+    for a in "$@"; do case "$a" in -*) ;; *) t="$(norm "$a")"; grep -vxF "$t" "$db" > "$db.t"; mv "$db.t" "$db" ;; esac; done ;;
+  ls)
+    jq -Rn '[inputs | select(length > 0)] | map({key: ., value: [{installed: true}]}) | from_entries' < "$db" ;;
+  prune)   # versions listées dans $st/prunable (une ligne « outil@version »), installées sous installs/
+    case " $* " in
+      *" --dry-run "*|*" -n "*) [ -f "$st/prunable" ] && sed 's/^/mise prune /' "$st/prunable" >&2 ;;
+      *) [ -f "$st/prunable" ] && while IFS= read -r tv; do rm -rf "$HOME/.local/share/mise/installs/${tv%@*}/${tv#*@}"; done < "$st/prunable"; rm -f "$st/prunable" ;;
+    esac ;;
+  where) d="$HOME/.local/share/mise/installs/${1%@*}/${1#*@}"; [ -d "$d" ] && echo "$d" || exit 1 ;;
+  *) : ;;
+esac
