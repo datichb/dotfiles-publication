@@ -22,14 +22,15 @@
 
 ## CI
 
-`.github/workflows/ci.yml`, en lecture seule sur le dépôt (`permissions: contents: read`, actions épinglées par commit) :
+Deux workflows, en lecture seule sur le dépôt (`permissions: contents: read`, actions épinglées par commit) : `ci.yml` sous Linux (`tests/shellcheck.sh`, types du cockpit avec `tsc --noEmit`, `CI=1 tests/run.sh` avec zsh, un vrai Chromium et un vrai `ssh-keygen`) et `ci-macos.yml` (les mêmes tests sous `/bin/bash` 3.2 et les outils BSD). macOS est à part parce que ses machines se font parfois attendre longtemps : la release ne suit que la CI Linux, le résultat macOS s'affiche à côté.
 
-| Quand | Où | Quoi |
+| Quand | Linux | macOS |
 |---|---|---|
-| PR avec l'étiquette `ci` (à la pose, puis à chaque push) | Linux | `tests/shellcheck.sh`, types du cockpit (`tsc --noEmit`), `CI=1 tests/run.sh` avec zsh, un vrai Chromium et un vrai `ssh-keygen` |
-| Version (tag `v*`) | Linux et macOS | la même chose, et sur macOS les tests sous `/bin/bash` 3.2 et les outils BSD |
-| Bouton « Run workflow » (onglet Actions) | Linux, macOS si coché | la même chose |
-| Dépôt public : chaque push sur `main`, chaque version, chaque PR | Linux et macOS | la même chose ; verte sur `main`, elle déclenche la release (`version.yml`) |
+| PR avec l'étiquette `ci` (à la pose, puis à chaque push) | oui | non |
+| Version (tag `v*`) | oui | oui |
+| Bouton « Run workflow » (onglet Actions) | oui (CI) | oui (CI macOS) |
+| Dépôt public : chaque push sur `main` | oui ; verte, elle déclenche la release (`version.yml`) | oui |
+| Dépôt public : chaque PR | oui | non |
 
 Une autre étiquette posée sur une PR ne relance rien ; un nouveau push annule l'exécution en cours de la même PR. Si un parcours navigateur échoue en CI, relance-le en local avec `DOTFILES_COCKPIT_TRACE=/tmp/trace.tsv PART=interface tests/run.sh` : la trace donne la durée de chaque appel au cockpit.
 
@@ -94,7 +95,7 @@ check "app remove désinstalle et ne retire que les dépendances devenues orphel
 | `home/.chezmoiscripts/` | Script relancé quand ta config change |
 | `install.sh`, `home/dot_config/dotfiles/Brewfile.socle` | Installation, socle d'outils |
 | `home/dot_local/bin/executable_dotfiles` | Point d'entrée : aide, aiguillage des commandes. Les commandes sont dans `home/dot_local/lib/dotfiles/cmd/`, un fichier par sujet (comptes, outils IA, réglages, paquets, état, export, menu, modules, mise à jour, hooks des projets, divers), tous chargés au démarrage |
-| `.github/workflows/` | `ci.yml` : la CI des deux dépôts (voir [CI](#ci)) |
+| `.github/workflows/` | `ci.yml` et `ci-macos.yml` : la CI des deux dépôts (voir [CI](#ci)) ; `version.yml` : la release du dépôt public |
 | `publication/` | `publier.sh` : une version vers le dépôt public (voir [Publier une version](#publier-une-version)) |
 | `tests/` | `run.sh` (orchestration, fonctions communes), `shellcheck.sh`, `parties/` (un fichier par partie), `mock/` (faux trousseau, chezmoi, curl, brew, npm, age…), `ui/` (parcours navigateur) |
 | `docs/` | Documentation : `commandes.md` (référence), guides par sujet (`outils-ia.md`, `brain.md`, `cockpit.md`), `securite.md`, `incident.md`, `depannage.md`, `personnaliser.md`, `quitter.md`, `contribuer.md` |

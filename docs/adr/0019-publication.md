@@ -15,7 +15,7 @@ L'atelier (ce dépôt) est privé : il porte l'historique complet, les issues, l
 3. **Numéro par date** : `vAAAA.MM.JJ`, comme les rubriques de `NOUVEAUTES.md` ; `.2`, `.3` pour une deuxième publication le même jour. Le numéro est écrit dans un fichier `VERSION` de l'instantané.
 4. **Contenu** : tout ce que suit git, sauf `docs/recherche/` (notes de travail) et `publication/` (l'outil lui-même). Les liens vers les recherches deviennent du texte simple ; le script refuse de publier s'il en reste un. Rien de personnel ni d'interne (noms, machines, services du mainteneur ou de son travail) : le script refuse aussi un instantané qui contient un motif de `publication/interdits`, liste qui reste dans l'atelier.
 5. **Auteur** : les commits publiés portent l'identité du compte GitHub du mainteneur, auteur et committer, comme ses autres commits (l'identité git du clone public, rangé dans le dossier de ce compte).
-6. **Une seule CI pour les deux dépôts** (`.github/workflows/ci.yml`). Elle se règle selon la visibilité du dépôt : privé, les minutes sont comptées (étiquette `ci`, versions, bouton) ; public, elles sont gratuites, et tout push et toute PR passent sous Linux et macOS.
+6. **Une seule CI pour les deux dépôts** (`ci.yml` sous Linux, `ci-macos.yml` à part : ses machines se font parfois attendre, la release ne suit que Linux). Elle se règle selon la visibilité du dépôt : privé, les minutes sont comptées (étiquette `ci`, versions, bouton) ; public, elles sont gratuites : tout push et toute PR passent sous Linux, chaque push sur `main` aussi sous macOS.
 
 ## Conséquences
 
