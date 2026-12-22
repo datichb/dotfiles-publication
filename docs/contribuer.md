@@ -29,13 +29,13 @@
 | PR avec l'étiquette `ci` (à la pose, puis à chaque push) | Linux | `tests/shellcheck.sh`, types du cockpit (`tsc --noEmit`), `CI=1 tests/run.sh` avec zsh, un vrai Chromium et un vrai `ssh-keygen` |
 | Version (tag `v*`) | Linux et macOS | la même chose, et sur macOS les tests sous `/bin/bash` 3.2 et les outils BSD |
 | Bouton « Run workflow » (onglet Actions) | Linux, macOS si coché | la même chose |
-| Dépôt public : chaque push sur `main`, chaque version, chaque PR | Linux et macOS | la même chose |
+| Dépôt public : chaque push sur `main`, chaque version, chaque PR | Linux et macOS | la même chose ; verte sur `main`, elle déclenche la release (`version.yml`) |
 
 Une autre étiquette posée sur une PR ne relance rien ; un nouveau push annule l'exécution en cours de la même PR. Si un parcours navigateur échoue en CI, relance-le en local avec `DOTFILES_COCKPIT_TRACE=/tmp/trace.tsv PART=interface tests/run.sh` : la trace donne la durée de chaque appel au cockpit.
 
 ## Publier une version
 
-Le dépôt public [`datichb/dotfiles-publication`](https://github.com/datichb/dotfiles-publication) reçoit un instantané par version ([ADR 0019](adr/0019-publication.md)) : l'état de `origin/main`, sans `docs/recherche/` ni `publication/`, en un seul commit étiqueté `vAAAA.MM.JJ`.
+Le dépôt public [`datichb/dotfiles-publication`](https://github.com/datichb/dotfiles-publication) reçoit un instantané par version ([ADR 0019](adr/0019-publication.md)) : l'état de `origin/main`, sans `docs/recherche/` ni `publication/`, en un seul commit, numéro `vAAAA.MM.JJ` dans `VERSION`. Quand la CI est verte sur ce commit, `.github/workflows/version.yml` crée l'étiquette et la release (notes : la dernière rubrique de `NOUVEAUTES.md`) : une version publiée est toujours une version testée, et il n'y a rien à cliquer.
 
 ```bash
 git clone https://github.com/datichb/dotfiles-publication ~/workspace/github-perso/dotfiles-publication   # une fois
@@ -46,6 +46,8 @@ publication/publier.sh ~/workspace/github-perso/dotfiles-publication           #
 La doc en ligne (<https://datichb.github.io/dotfiles-publication/>) est le site GitHub Pages du dépôt public : le README, `NOUVEAUTES.md` et `docs/`, rendus depuis la racine de `main` (`_config.yml` exclut le code). Il se reconstruit à chaque publication ; à activer une fois dans Settings → Pages (Deploy from a branch, `main`, `/ (root)`).
 
 Rien de personnel ni d'interne ne part : ni nom, ni machine, ni service de ton installation ou de ton travail. Dans la doc, le code et les tests, les exemples restent génériques (`*.example`, Alice, Camille). `publication/publier.sh` refuse de publier un instantané qui contient un des motifs de `publication/interdits` (liste qui reste dans l'atelier : complète-la au besoin).
+
+Une version passe par ce script, envoyé depuis ton Mac, avec l'identité de ton compte (celle du dossier où est rangé le clone public).
 
 Le script refuse aussi s'il n'y a rien de nouveau, si le clone public a des changements, ou s'il reste un lien vers les recherches. La CI du dépôt public tourne alors sous Linux et macOS (minutes gratuites pour un dépôt public).
 

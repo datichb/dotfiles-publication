@@ -11,10 +11,10 @@ L'atelier (ce dépôt) est privé : il porte l'historique complet, les issues, l
 ## Décision
 
 1. **Trois dépôts** : l'atelier, privé (le travail) ; `datichb/dotfiles-publication`, public (le code versionné, la doc, la CI) ; `datichb/homebrew-tap`, public (les formules Homebrew, une étape suivante).
-2. **Un instantané par version.** Le dépôt public n'a pas l'historique de l'atelier : chaque version y est un seul commit, l'état de `origin/main` de l'atelier, suivi d'une étiquette. `publication/publier.sh` le prépare et l'envoie.
+2. **Un instantané par version.** Le dépôt public n'a pas l'historique de l'atelier : chaque version y est un seul commit, l'état de `origin/main` de l'atelier. `publication/publier.sh` le prépare et l'envoie ; l'étiquette et la release sont créées par `version.yml` quand la CI est verte sur ce commit (seul job avec le droit d'écrire, et seulement les étiquettes et releases).
 3. **Numéro par date** : `vAAAA.MM.JJ`, comme les rubriques de `NOUVEAUTES.md` ; `.2`, `.3` pour une deuxième publication le même jour. Le numéro est écrit dans un fichier `VERSION` de l'instantané.
 4. **Contenu** : tout ce que suit git, sauf `docs/recherche/` (notes de travail) et `publication/` (l'outil lui-même). Les liens vers les recherches deviennent du texte simple ; le script refuse de publier s'il en reste un. Rien de personnel ni d'interne (noms, machines, services du mainteneur ou de son travail) : le script refuse aussi un instantané qui contient un motif de `publication/interdits`, liste qui reste dans l'atelier.
-5. **Auteur** : les commits publiés portent le nom du propriétaire du dépôt (`datichb`) et son adresse GitHub « noreply », jamais un nom ou une adresse personnels.
+5. **Auteur** : les commits publiés portent l'identité du compte GitHub du mainteneur, auteur et committer, comme ses autres commits (l'identité git du clone public, rangé dans le dossier de ce compte).
 6. **Une seule CI pour les deux dépôts** (`.github/workflows/ci.yml`). Elle se règle selon la visibilité du dépôt : privé, les minutes sont comptées (étiquette `ci`, versions, bouton) ; public, elles sont gratuites, et tout push et toute PR passent sous Linux et macOS.
 
 ## Conséquences
