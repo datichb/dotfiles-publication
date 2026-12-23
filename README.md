@@ -291,7 +291,7 @@ Pour les autres comptes, à la main :
 dotfiles update
 ```
 
-Le dépôt est mis à jour (`git pull`), dotfiles montre les nouveautés ([toutes les nouveautés](NOUVEAUTES.md)) et ce qui va changer sur ton Mac, puis applique après ton accord. Seuls les commits signés ou fusionnés par une pull request sont acceptés ([Sécurité](docs/securite.md#signature-des-commits-à-la-mise-à-jour)). Si quelque chose casse : `dotfiles update --revenir` réapplique la version d'avant. `dotfiles status` et la barre des menus te signalent quand une nouvelle version est disponible (pratique avec plusieurs Macs). Rouvre ensuite le Terminal. Un souci ? Voir [Dépannage](docs/depannage.md).
+**Installé par Homebrew** : dotfiles te propose la nouvelle version du tap, l'installe après ton accord (`brew upgrade`, vérifiée par son empreinte), montre les nouveautés et ce qui va changer sur ton Mac, puis applique. **Installé en clonant le dépôt** : le dépôt est mis à jour (`git pull`), avec les mêmes étapes ; seuls les commits signés ou fusionnés par une pull request sont acceptés ([Sécurité](docs/securite.md#vérifier-ce-qui-arrive-par-dotfiles-update)). Dans les deux cas, rien n'est appliqué sans ton accord ([toutes les nouveautés](NOUVEAUTES.md)). Si quelque chose casse : `dotfiles update --revenir` réapplique la version d'avant. `dotfiles status` et la barre des menus te signalent quand une nouvelle version est disponible (pratique avec plusieurs Macs). Rouvre ensuite le Terminal. Un souci ? Voir [Dépannage](docs/depannage.md).
 
 > **Installé en clonant le dépôt public** : `dotfiles update` refuse les nouvelles versions, signées par la clé du mainteneur et non par une clé de ton Mac. Passe plutôt à Homebrew avec `dotfiles update --vers-homebrew` (ton clone reste en place) ; sinon, lis ce qui change (les [nouveautés](NOUVEAUTES.md), ou `git log -p HEAD..origin/main` dans le dossier de dotfiles après un `git fetch`), puis `dotfiles update --no-verify`.
 
@@ -304,10 +304,11 @@ dotfiles clean                      # fais le tri : ce qui n'est pas au catalogu
 dotfiles export ~/mon-mac.toml      # comptes, outils, serveurs MCP, catalogue, ta config Claude Code… sans aucun jeton
 ```
 
-Range le fichier hors du Mac (NAS, clé, cloud). Sur le Mac neuf, avec Homebrew, clone le dépôt comme à l'étape 2, puis :
+Range le fichier hors du Mac (NAS, clé, cloud). Sur le Mac neuf, avec Homebrew, récupère dotfiles comme à l'étape 2, puis :
 
 ```bash
-./install.sh --from ~/mon-mac.toml
+"$(brew --prefix)/opt/dotfiles/libexec/install.sh" --from ~/mon-mac.toml   # installé par Homebrew
+./install.sh --from ~/mon-mac.toml                                         # depuis ton clone
 ```
 
 Tout est rejoué sans question ; seuls les jetons sont demandés, à l'invite masquée (Entrée seule pour les saisir plus tard avec `secret set`).

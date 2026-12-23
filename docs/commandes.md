@@ -45,7 +45,7 @@ Les deux commandes affichent aussi leur aide : `dotfiles help` et `secret help`.
 
 ### Catalogue d'outils (Homebrew)
 
-Ce que tu installes passe par le catalogue : l'outil sait ce que tu as voulu, et donc ce qui traîne. Le **socle** (git, chezmoi, mise…) vient du dépôt et ne peut pas être retiré.
+Ce que tu installes passe par le catalogue : l'outil sait ce que tu as voulu, et donc ce qui traîne. Le **socle** (git, chezmoi, mise…) vient du dépôt et ne peut pas être retiré. La formule `dotfiles` (installé par Homebrew) n'est pas un outil du catalogue : `app add`, `app remove` et `app adopt` la refusent, elle ne compte pas dans les outils hors catalogue, et elle se met à jour par `dotfiles update`.
 
 | Commande | Rôle |
 |---|---|
@@ -127,7 +127,7 @@ Les `node_modules` des projets ne sont pas comptés : ils appartiennent aux proj
 | `dotfiles update --revenir [-y]` | Revient à la version d'avant la dernière mise à jour (montre ce que tu perds, d'après `NOUVEAUTES.md`, sinon les commits retirés, puis `chezmoi apply`). Utile si `chezmoi apply` échoue en cours de route ou si la nouvelle version casse quelque chose. Les mises à jour sont alors suspendues (`status` et la barre des menus le disent) jusqu'au prochain `dotfiles update`, qui repropose la version écartée. Un seul retour à la fois Installé par Homebrew : réapplique la version gardée avant le dernier `brew upgrade`. |
 | `dotfiles update --vers-homebrew [-y]` | Passe d'un clone du dépôt au mode Homebrew ([ADR 0020](adr/0020-livraison-homebrew.md)) : installe la formule si besoin (`brew install datichb/tap/dotfiles`) et l'épingle, fait pointer la config vers sa copie, montre l'aperçu puis applique. Un refus laisse dotfiles sur ton clone ; le clone n'est jamais touché |
 | `dotfiles trust [init [--force]]` | Montre (ou fige) les clés de confiance de ce Mac : tes clés de signature SSH et la clé de GitHub (mode dépôt ; installé par Homebrew, les versions sont vérifiées par la formule du tap) |
-| `dotfiles upgrade [<paquet>]` | Sans argument : `brew upgrade` puis `mise upgrade`. Avec un nom : ce paquet Homebrew seulement. Puis état à jour |
+| `dotfiles upgrade [<paquet>]` | Sans argument : `brew upgrade` puis `mise upgrade`. Avec un nom : ce paquet Homebrew seulement. Puis état à jour. Jamais dotfiles lui-même, épinglé quand il est installé par Homebrew : c'est `dotfiles update` |
 
 ### Réinstallation
 

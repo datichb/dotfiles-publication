@@ -13,7 +13,8 @@
 - [Git et le terminal](#git-et-le-terminal) : gitleaks, hooks, historique, signature
 - [Ce qui sort du Mac](#ce-qui-sort-du-mac) : dépôt de contexte, export, serveurs MCP
 - [Skills : du code que l'agent exécute](#skills--du-code-que-lagent-exécute)
-- [Signature des commits à la mise à jour](#signature-des-commits-à-la-mise-à-jour)
+- [Vérifier ce qui arrive par `dotfiles update`](#vérifier-ce-qui-arrive-par-dotfiles-update) : installé par Homebrew
+- [Signature des commits à la mise à jour](#signature-des-commits-à-la-mise-à-jour) : installé en clonant le dépôt
 
 ## Les jetons
 
@@ -73,6 +74,13 @@ Une skill n'est pas qu'un texte : elle peut contenir des scripts, que l'agent la
 - **Relecture obligatoire quand il y a du code** : tout fichier qui n'est pas de la documentation (script, exécutable, dossier `scripts/`) doit être relu. En interactif, tu tapes le nom de la skill pour le confirmer ; sinon, `--relu` après l'avoir fait.
 - Une skill qui **vient avec un projet** et que tu adoptes vers la portée du projet est marquée `metadata.origine: projet` : dotfiles la suit et la signale si elle ne sert plus, mais ne la range, ne la déplace ni ne la modifie jamais tout seul. Le curateur ne touche qu'aux skills que dotfiles gère (commun, casquettes, `skills add --projet`). L'usage noté (nom de la skill, casquette, nom du projet) ne contient aucun contenu de session.
 - Les skills récupérées par `npx` restent **non gérées** tant qu'elles ne sont pas adoptées. Une skill non gérée portant le même nom qu'une skill gérée la masque : `dotfiles brain skills apply` le signale.
+
+## Vérifier ce qui arrive par `dotfiles update`
+
+Deux façons d'installer, deux vérifications ([ADR 0020](adr/0020-livraison-homebrew.md)) :
+
+- **Installé par Homebrew** : chaque version est une archive publiée, dont l'empreinte (`sha256`) est écrite dans la formule du tap `datichb/tap`. Homebrew refuse une archive qui ne correspond pas. La confiance repose donc sur le tap, mis à jour seulement par la release du dépôt public, après une CI verte. La formule est **épinglée** (`brew pin dotfiles`) : aucun `brew upgrade` ne l'installe sans passer par `dotfiles update`, qui demande avant d'installer, montre l'aperçu, et garde la version d'avant (`dotfiles update --revenir`). `dotfiles trust` et `--no-verify` ne servent pas dans ce mode.
+- **Installé en clonant le dépôt** : chaque commit est vérifié par sa signature, ci-dessous.
 
 ## Signature des commits à la mise à jour
 
