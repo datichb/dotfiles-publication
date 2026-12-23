@@ -8,6 +8,7 @@ Premier réflexe : `dotfiles doctor`, qui vérifie l'installation et teste chaqu
 |---|---|
 | `brew install datichb/tap/dotfiles` : « No available formula » | Le tap n'est pas encore à jour : `brew update`, puis relance. La formule arrive avec la première version publiée qui la contient |
 | `install.sh` (Homebrew) : « La config pointe vers …, pas vers ce dossier » | Une installation précédente par clone : ta config chezmoi pointe vers ce clone. Garde-le (et mets à jour par git), ou remplace `sourceDir` dans `~/.config/chezmoi/chezmoi.toml` par `/opt/homebrew/opt/dotfiles/libexec`, puis relance |
+| `brew upgrade` : « Not upgrading 1 pinned package: dotfiles » | Normal : la formule dotfiles est épinglée pour que seul `dotfiles update` la mette à jour (aperçu, retour possible). Lance `dotfiles update` |
 | `dotfiles update` (Homebrew) : « dotfiles n'est plus installé par Homebrew » | La formule a été désinstallée : `brew install datichb/tap/dotfiles`, puis `dotfiles update` |
 | `dotfiles: command not found` | Terminal ouvert avant l'installation : `exec zsh` |
 | git demande un identifiant, ou `HTTP Basic: Access denied` | Jeton absent, incorrect ou révoqué. `dotfiles doctor` le dit ; puis `secret set <compte>` |
