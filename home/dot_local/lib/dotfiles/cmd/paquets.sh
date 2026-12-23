@@ -126,13 +126,18 @@ is_installed() {
   if is_mise_src "$1"; then mise_installed | in_list "$1" "$2"
   else brew list --versions $(src_flag "$1") "$2" >/dev/null 2>&1; fi
 }
+# La formule dotfiles (ADR 0020) est dotfiles lui-même, pas un outil : hors catalogue, jamais adoptée, ajoutée,
+# retirée ni mise à jour par ces commandes (dotfiles update s'en charge, et la garde épinglée)
+is_self_pkg() { [ "$1" = brew ] || [ -z "$1" ] || return 1; [ "${2##*/}" = dotfiles ]; }
+self_pkg_refuse() { die "dotfiles s'installe et se met à jour lui-même (dotfiles update) : pas par le catalogue d'outils"; }
+
 # Clé de comparaison : les formules d'un tap (tap/dépôt/nom) se comparent par leur nom court
 KEY_AWK='function key(s, n) { if (s == "brew") sub(/.*\//, "", n); return s "\t" n }'
 
 # Installés à la main : formules demandées, apps, CLI mise, npm -g ;
 # ni dans le socle, ni au catalogue, ni ignorés. Sortie TSV : source nom
 undeclared() {
-  local known; known="$( { socle_entries; toml_apps; toml_ignored; tool_packages; } | awk -F'\t' "$KEY_AWK"' { print key($1, $2) }')"
+  local known; known="$( { socle_entries; toml_apps; toml_ignored; tool_packages; printf 'brew\tdotfiles\n'; } | awk -F'\t' "$KEY_AWK"' { print key($1, $2) }')"
   { brew leaves --installed-on-request 2>/dev/null | awk '{ print "brew\t" $0 }'
     brew list --cask -1 2>/dev/null | awk '{ print "cask\t" $0 }'
     mise_installed; npm_global; } |
@@ -217,6 +222,7 @@ cmd_app_add() {
   parse_app_args "$@"
   local name="$APP_NAME" src="$APP_SRC"
   [ -n "$name" ] || die "Usage : dotfiles app add <nom> [--cask|--formula|--npm|--pipx|--cargo]"
+  ! is_self_pkg "$src" "$name" || self_pkg_refuse
   ensure_config
   if [ -z "$src" ]; then
     valid_app "$name" || die "Nom invalide : $name"
@@ -323,6 +329,7 @@ cmd_app_remove() {
     # shellcheck disable=SC2046
     interactive && [ -n "$(toml_apps)" ] && choose name "Outil à retirer du catalogue" $(toml_apps | cut -f2 | sort -u) || die "Usage : dotfiles app remove <nom> [--cask|--formula|--npm|--pipx|--cargo]"
   fi
+  ! is_self_pkg "$src" "$name" || self_pkg_refuse
   if [ -z "$src" ]; then
     found="$(toml_apps | awk -F'\t' -v n="$name" '$2 == n { print $1 }')"
     case "$(printf '%s\n' "$found" | grep -c .)" in
@@ -418,6 +425,7 @@ cmd_app_adopt() {
   parse_app_args "$@"
   ensure_config
   local name="$APP_NAME" src="$APP_SRC" rows all=0 n=0 s
+  [ -z "$name" ] || ! is_self_pkg "$src" "$name" || self_pkg_refuse
   if [ -n "$name" ]; then
     if [ -z "$src" ]; then
       for s in brew cask npm pypi cargo; do is_installed "$s" "$name" && { src="$s"; break; }; done

@@ -258,7 +258,7 @@ status_compute() {
   trap 'kill $pids 2>/dev/null; rm -rf "$wd"; trap - INT TERM; exit 130' INT TERM
   sc_bg() { local n="$1"; shift; ( "$@" > "$wd/$n" 2>/dev/null ) & pids="$pids $!"; }
   sc_orphans() { brew_orphans > "$wd/orphans"; orphans_used "$(cat "$wd/orphans")" > "$wd/oused"; }
-  sc_outdated() { brew outdated --quiet; }
+  sc_outdated() { brew outdated --quiet | grep -vE '(^|/)dotfiles$'; }   # dotfiles : dotfiles update (ADR 0020)
   if [ $have_brew = 1 ]; then
     sc_bg missing declared_missing; sc_bg undecl undeclared; sc_bg orphans sc_orphans
     sc_bg outdated sc_outdated; sc_bg brew_kb brew_cleanup_kb

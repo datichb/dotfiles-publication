@@ -293,7 +293,7 @@ dotfiles update
 
 Le dépôt est mis à jour (`git pull`), dotfiles montre les nouveautés ([toutes les nouveautés](NOUVEAUTES.md)) et ce qui va changer sur ton Mac, puis applique après ton accord. Seuls les commits signés ou fusionnés par une pull request sont acceptés ([Sécurité](docs/securite.md#signature-des-commits-à-la-mise-à-jour)). Si quelque chose casse : `dotfiles update --revenir` réapplique la version d'avant. `dotfiles status` et la barre des menus te signalent quand une nouvelle version est disponible (pratique avec plusieurs Macs). Rouvre ensuite le Terminal. Un souci ? Voir [Dépannage](docs/depannage.md).
 
-> **Installé en clonant le dépôt public** : `dotfiles update` refuse les nouvelles versions, signées par la clé du mainteneur et non par une clé de ton Mac. Installe plutôt par Homebrew ; sinon, lis ce qui change (les [nouveautés](NOUVEAUTES.md), ou `git log -p HEAD..origin/main` dans le dossier de dotfiles après un `git fetch`), puis `dotfiles update --no-verify`.
+> **Installé en clonant le dépôt public** : `dotfiles update` refuse les nouvelles versions, signées par la clé du mainteneur et non par une clé de ton Mac. Passe plutôt à Homebrew avec `dotfiles update --vers-homebrew` (ton clone reste en place) ; sinon, lis ce qui change (les [nouveautés](NOUVEAUTES.md), ou `git log -p HEAD..origin/main` dans le dossier de dotfiles après un `git fetch`), puis `dotfiles update --no-verify`.
 
 ### Réinstaller ton Mac
 

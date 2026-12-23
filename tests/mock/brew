@@ -66,11 +66,19 @@ done
 # dotfiles installé par Homebrew (ADR 0020) : $st/dotfiles-stable = la version du tap (sans v) ; $st/dotfiles-next =
 # la copie que brew upgrade installe (Cellar/dotfiles/<version>/libexec, opt/dotfiles relié à elle)
 prefix="${MOCK_BREW_PREFIX:-/opt/homebrew}"
-if [ "${args[0]:-}" = dotfiles ]; then
+if [ "${args[0]:-}" = dotfiles ] || [ "${args[0]:-}" = datichb/tap/dotfiles ]; then
+  pinned() { [ -f "$st/dotfiles-pinned" ]; }
   case "$cmd" in
+    pin) : > "$st/dotfiles-pinned"; exit 0 ;;
+    unpin) rm -f "$st/dotfiles-pinned"; exit 0 ;;
+    install) [ -d "$st/dotfiles-next" ] || { echo "Error: No available formula with the name \"${args[0]}\"" >&2; exit 1; }
+             v="$(tr -d '[:space:]v' < "$st/dotfiles-next/VERSION")"
+             mkdir -p "$prefix/Cellar/dotfiles/$v" && mv "$st/dotfiles-next" "$prefix/Cellar/dotfiles/$v/libexec" || exit 1
+             mkdir -p "$prefix/opt" && ln -sfn "../Cellar/dotfiles/$v" "$prefix/opt/dotfiles"; exit 0 ;;
     info) [ -f "$st/dotfiles-stable" ] || exit 1
           printf '{"formulae":[{"versions":{"stable":"%s"}}]}\n' "$(cat "$st/dotfiles-stable")"; exit 0 ;;
-    upgrade) printf '%s\n' dotfiles >> "$st/upgrades"
+    upgrade) if pinned; then echo "Error: Not upgrading 1 pinned package: dotfiles" >&2; exit 1; fi
+             printf '%s\n' dotfiles >> "$st/upgrades"
              [ -d "$st/dotfiles-next" ] || exit 0
              v="$(tr -d '[:space:]v' < "$st/dotfiles-next/VERSION")"
              mkdir -p "$prefix/Cellar/dotfiles/$v" && mv "$st/dotfiles-next" "$prefix/Cellar/dotfiles/$v/libexec" || exit 1

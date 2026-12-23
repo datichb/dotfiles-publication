@@ -5,6 +5,8 @@ Ce qui change pour toi, version par version, la plus récente en haut. `dotfiles
 Pour contribuer : une ligne par changement que tu verrais (commande, message, comportement), écrite pour l'utilisateur, sous la date du jour (`## jj/mm/aaaa`, créée si besoin). Rien pour une correction interne ou un test.
 
 ## 23/12/2026
+- Tu as cloné le dépôt public ? `dotfiles update --vers-homebrew` passe à l'installation par Homebrew : la formule est installée, la config la suit, et ton clone reste en place.
+- Installé par Homebrew, dotfiles est épinglé : un `brew upgrade` ne le met plus à jour sans aperçu, c'est `dotfiles update` qui s'en charge. Il n'apparaît plus parmi tes outils hors catalogue ni dans les mises à jour Homebrew.
 - dotfiles s'installe par Homebrew : `brew install datichb/tap/dotfiles`, puis l'`install.sh` qu'il indique. Ensuite, `dotfiles update` passe par `brew upgrade` (chaque version est vérifiée par son empreinte), montre ce qui change, et `dotfiles update --revenir` remet la version d'avant.
 
 ## 22/12/2026

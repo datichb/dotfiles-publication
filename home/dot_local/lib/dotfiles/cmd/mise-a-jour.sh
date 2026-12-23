@@ -59,17 +59,19 @@ shell_reload_mark() {
 }
 
 cmd_update() {
-  local yes=0 noverify=0 revert=0 src branch dirty behind ahead prev="" oldprev=""
+  local yes=0 noverify=0 revert=0 tobrew=0 src branch dirty behind ahead prev="" oldprev=""
   while [ $# -gt 0 ]; do
     case "$1" in
       -y|--yes) yes=1 ;;
       --no-verify) noverify=1 ;;
       --revenir) revert=1 ;;
+      --vers-homebrew) tobrew=1 ;;
       *) die "Option inconnue : $1" ;;
     esac
     shift
   done
   ensure_config
+  [ $tobrew = 0 ] || { update_to_brew "$yes"; return; }
   if repo_brew; then
     if [ $revert = 1 ]; then update_revert_brew "$yes"; else update_brew "$yes"; fi; return
   fi
@@ -185,6 +187,7 @@ update_brew() { # update_brew YES
     src="$opt"
   fi
   cur="$(repo_version)"
+  brew pin dotfiles >/dev/null 2>&1   # pour une installation d'avant l'épinglage (ADR 0020)
   printf '  %s%sMise à jour de dotfiles%s  %s(Homebrew, %s)%s\n\n' "$C_B" "$C_C" "$C_Z" "$C_D" "$cur" "$C_Z"
   step "brew update"
   HOMEBREW_NO_ENV_HINTS=1 brew update --quiet >/dev/null 2>&1 || warn "  brew update a échoué (réseau ?) : je compare avec la dernière version connue du tap"
@@ -195,7 +198,10 @@ update_brew() { # update_brew YES
     rm -rf "$UPDATE_KEEP"; mkdir -p "$UPDATE_KEEP"
     cp -R "$src/." "$UPDATE_KEEP/" || die "Copie de la version en place impossible ($UPDATE_KEEP) : rien n'est changé"
     step "brew upgrade dotfiles"
-    HOMEBREW_NO_ENV_HINTS=1 brew upgrade dotfiles >/dev/null 2>&1 || die "brew upgrade dotfiles a échoué : rien n'est appliqué"
+    # Épinglée hors de dotfiles update (aucun brew upgrade ne la touche) : désépinglée le temps de cette mise à jour
+    brew unpin dotfiles >/dev/null 2>&1
+    HOMEBREW_NO_ENV_HINTS=1 brew upgrade dotfiles >/dev/null 2>&1 || { brew pin dotfiles >/dev/null 2>&1; die "brew upgrade dotfiles a échoué : rien n'est appliqué"; }
+    brew pin dotfiles >/dev/null 2>&1
     printf '%s\n' "$cur" > "$UPDATE_PREV"
     ok "dotfiles $(repo_version) installé par Homebrew"
     news="$(news_files "$UPDATE_KEEP/NOUVEAUTES.md" "$src/NOUVEAUTES.md")"
@@ -207,6 +213,32 @@ update_brew() { # update_brew YES
     ok "dotfiles $cur installé par Homebrew, pas encore appliqué sur ce Mac"
   fi
   update_preview_apply "$yes" update_refused_brew
+}
+
+# update --vers-homebrew : d'un clone au mode Homebrew. La formule est installée si besoin et épinglée, la config
+# pointe vers sa copie ; l'aperçu, puis l'application. Le clone n'est pas touché.
+update_to_brew() { # update_to_brew YES
+  local yes="$1" old opt
+  if repo_brew; then ok "dotfiles est déjà installé par Homebrew ($(repo_version)) : dotfiles update pour le mettre à jour"; return 0; fi
+  need_brew
+  old="$(repo_dir)"; opt="$(brew_source)"
+  printf '  %s%sPasser à Homebrew%s  %s%s → %s%s\n\n' "$C_B" "$C_C" "$C_Z" "$C_D" "${old:-?}" "$opt" "$C_Z"
+  if [ ! -f "$opt/VERSION" ]; then
+    if [ "$yes" = 0 ] && ! ask_yn "  Installer dotfiles par Homebrew (brew install datichb/tap/dotfiles) ?" o; then info "  Rien n'est changé."; return 0; fi
+    step "brew install datichb/tap/dotfiles"
+    HOMEBREW_NO_ENV_HINTS=1 brew install datichb/tap/dotfiles >/dev/null 2>&1 && [ -f "$opt/VERSION" ] \
+      || die "brew install datichb/tap/dotfiles a échoué (brew update, puis relance) : rien n'est changé"
+  fi
+  brew pin dotfiles >/dev/null 2>&1
+  info "  Ton clone : $(repo_version) ; la copie de Homebrew : $(tr -d '[:space:]' < "$opt/VERSION")"
+  source_dir_set "$opt" || die "Config chezmoi non modifiable ($CHEZMOI_CONFIG)"
+  update_preview_apply "$yes" update_refused_to_brew "$old"
+  [ "$(repo_dir)" = "$opt" ] || return 0
+  info "  ${C_D}Ton clone ($old) ne sert plus à dotfiles : garde-le pour y contribuer, ou supprime-le. Mises à jour : dotfiles update.${C_Z}"
+}
+update_refused_to_brew() { # update_refused_to_brew ANCIENNE_SOURCE
+  source_dir_set "$1" || die "Config chezmoi non modifiable ($CHEZMOI_CONFIG)"
+  info "  Rien n'est appliqué : dotfiles reste sur ton clone ($1). Plus tard : dotfiles update --vers-homebrew"
 }
 
 update_refused_brew() {
@@ -265,6 +297,7 @@ cmd_upgrade() {
   if [ -n "${1:-}" ]; then
     # Un seul paquet (formule ou app) : celui choisi dans le menu
     valid_app "$1" || die "Nom invalide : $1"
+    [ "${1##*/}" != dotfiles ] || die "dotfiles se met à jour par dotfiles update (aperçu, retour possible), pas par brew upgrade"
     step "brew upgrade $1"
     brew upgrade "$1" || die "Mise à jour de $1 échouée"
     ok "$1 à jour"

@@ -165,24 +165,38 @@ journey "J'ai installé dotfiles par Homebrew : je mets à jour, je refuse, je r
 # Une fausse installation Homebrew : opt/dotfiles relié à Cellar/dotfiles/<version>, copie du dépôt testé sans .git
 export MOCK_BREW_PREFIX="$T/brew"; bst="$HOME/.mock-brew"
 copie() { mkdir -p "$1" && (cd "$REPO" && tar --exclude=.git --exclude=node_modules --exclude=./tests -cf - .) | (cd "$1" && tar -xf -) && printf 'v%s\n' "$2" > "$1/VERSION"; }
-copie "$MOCK_BREW_PREFIX/Cellar/dotfiles/2026.12.30/libexec" 2026.12.30
-mkdir -p "$MOCK_BREW_PREFIX/opt"; ln -sfn ../Cellar/dotfiles/2026.12.30 "$MOCK_BREW_PREFIX/opt/dotfiles"; echo 2026.12.30 > "$bst/dotfiles-stable"
+copie "$bst/dotfiles-next" 2026.12.30; echo 2026.12.30 > "$bst/dotfiles-stable"
 bopt="$MOCK_BREW_PREFIX/opt/dotfiles/libexec"; cp "$cfg" "$T/cfg.avant-brew"
-python3 -c "import re,sys;p=sys.argv[1];s=open(p).read();open(p,'w').write(re.sub(r'(?m)^sourceDir = .*$', 'sourceDir = \"'+sys.argv[2]+'\"', s, count=1))" "$cfg" "$bopt"
 sdir() { awk -F'"' '/^sourceDir/ { print $2; exit }' "$cfg"; }
+clone="$(sdir)"
+out="$(printf 'o\nn\n' | DOTFILES_DIFF_CMD="echo ~/.zshrc modifié" dotfiles update --vers-homebrew 2>&1)"
+check "update --vers-homebrew : installe la formule et l'épingle, montre l'aperçu ; un refus laisse dotfiles sur mon clone" \
+  'has "$out" "brew install datichb/tap/dotfiles"' '[ -f "$bopt/VERSION" ]' '[ -f "$bst/dotfiles-pinned" ]' 'has "$out" "zshrc modifié"' \
+  'has "$out" "dotfiles reste sur ton clone"' '[ "$(sdir)" = "$clone" ]'
+out="$(dotfiles update --vers-homebrew -y 2>&1)"
+check "update --vers-homebrew -y : la config pointe vers la copie de Homebrew, appliquée ; mon clone n'est pas touché" \
+  '[ "$(sdir)" = "$bopt" ]' '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' 'has "$out" "ne sert plus à dotfiles"' '[ -e "$clone/.git" ]' \
+  'has "$(dotfiles update --vers-homebrew 2>&1)" "déjà installé par Homebrew"'
 out="$(dotfiles update -y 2>&1)"
-check "première mise à jour : la copie de Homebrew est appliquée, la version vient de VERSION ; ni git ni clés de confiance" \
-  'has "$out" "installé par Homebrew, pas encore appliqué"' '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' \
+check "ensuite : version tirée de VERSION, ni git ni clés de confiance" \
+  '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' \
   'has "$(dotfiles doctor 2>&1)" "v2026.12.30 (Homebrew)"' 'has "$(dotfiles trust 2>&1)" "vérifiée par son empreinte"' \
   '[ "$(dotfiles update -y 2>&1 | grep -c "Déjà à jour (v2026.12.30)")" = 1 ]'
 copie "$bst/dotfiles-next" 2026.12.31; printf '\n## 31/12/2026\n- Une nouveauté de fin d année.\n' >> "$bst/dotfiles-next/NOUVEAUTES.md"; echo 2026.12.31 > "$bst/dotfiles-stable"
 check "status sait qu'une nouvelle version attend dans le tap" '[ "$(dotfiles status --json | jq ".updates.dotfiles.behind")" = 1 ]'
+printf 'dotfiles\nwget\n' > "$bst/outdated"; echo request > "$bst/formula/dotfiles"
+check "la formule dotfiles n'est pas un outil : ni dans les mises à jour Homebrew, ni hors catalogue ; ajout, retrait, adoption et brew upgrade refusés" \
+  '[ "$(dotfiles status --json | jq -c ".updates.brew")" = "[\"wget\"]" ]' '! dotfiles status --json | jq -e ".packages.undeclared[] | select(.name == \"dotfiles\")" >/dev/null' \
+  'o="$(dotfiles app add dotfiles 2>&1)"; [ $? != 0 ] && has "$o" "se met à jour lui-même"' '! dotfiles app remove dotfiles >/dev/null 2>&1' \
+  '! dotfiles app adopt dotfiles >/dev/null 2>&1' 'o="$(dotfiles upgrade dotfiles 2>&1)"; [ $? != 0 ] && has "$o" "dotfiles update"' \
+  '! brew upgrade dotfiles 2>/dev/null' '[ -d "$bst/dotfiles-next" ]'
+rm -f "$bst/outdated" "$bst/formula/dotfiles"
 out="$(printf 'n\n' | dotfiles update 2>&1)"
 check "nouvelle version : on me demande avant brew upgrade, et un non ne change rien" \
   'has "$out" "Nouvelle version : v2026.12.30 → v2026.12.31"' 'has "$out" "Rien n.est changé"' '! grep -qx dotfiles "$bst/upgrades" 2>/dev/null' '[ -d "$bst/dotfiles-next" ]'
 out="$(printf 'o\nn\n' | DOTFILES_DIFF_CMD="echo ~/.zshrc modifié" dotfiles update 2>&1)"
 check "installée, mais l'aperçu refusé : ce Mac garde l'ancienne version en attendant, rien d'autre ne l'appliquera (régression du git reset)" \
-  'has "$out" "dotfiles v2026.12.31 installé par Homebrew"' 'has "$out" "· Une nouveauté de fin d année."' 'has "$out" "zshrc modifié"' \
+  'has "$out" "dotfiles v2026.12.31 installé par Homebrew"' '[ -f "$bst/dotfiles-pinned" ]' 'has "$out" "· Une nouveauté de fin d année."' 'has "$out" "zshrc modifié"' \
   'has "$out" "ce Mac garde v2026.12.30 en attendant"' '[ "$(sdir)" = "$HOME/.local/state/dotfiles/precedente" ]' \
   '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' '[ "$(cat "$bopt/VERSION")" = v2026.12.31 ]'
 out="$(dotfiles update -y 2>&1)"

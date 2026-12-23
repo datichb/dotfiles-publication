@@ -21,7 +21,9 @@ command -v brew >/dev/null 2>&1 || die "Homebrew est requis : https://brew.sh"
 SRC="$REPO"
 case "$REPO" in
   */Cellar/dotfiles/*/libexec) SRC="$(brew --prefix)/opt/dotfiles/libexec"
-    [ -f "$SRC/VERSION" ] || die "Copie de Homebrew introuvable ($SRC) : brew reinstall datichb/tap/dotfiles" ;;
+    [ -f "$SRC/VERSION" ] || die "Copie de Homebrew introuvable ($SRC) : brew reinstall datichb/tap/dotfiles"
+    # Épinglée : seul dotfiles update la met à jour (aperçu, retour possible), aucun brew upgrade
+    brew pin dotfiles >/dev/null 2>&1 || true ;;
 esac
 
 info "1/6 · Outils du socle"
