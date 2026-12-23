@@ -1,6 +1,6 @@
 # dotfiles
 
-[![CI](https://github.com/datichb/dotfiles-publication/actions/workflows/ci.yml/badge.svg)](https://github.com/datichb/dotfiles-publication/actions/workflows/ci.yml) · [Doc en ligne](https://datichb.github.io/dotfiles-publication/) · [Code](https://github.com/datichb/dotfiles-publication)
+[![CI](https://github.com/datichb/dotfiles-publication/actions/workflows/ci.yml/badge.svg)](https://github.com/datichb/dotfiles-publication/actions/workflows/ci.yml) · [Doc en ligne](https://dotfiles.datiche.fr/) · [Code](https://github.com/datichb/dotfiles-publication)
 
 Ton Mac prêt pour le travail en une commande.
 

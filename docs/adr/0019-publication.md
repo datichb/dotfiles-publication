@@ -22,6 +22,6 @@ L'atelier (ce dépôt) est privé : il porte l'historique complet, les issues, l
 - Les numéros d'issues cités dans la doc (`#123`) renvoient à l'atelier, invisibles du public. Acceptable pour l'instant ; à reprendre avec la doc publique.
 - Une correction faite directement dans le dépôt public serait écrasée par la version suivante : tout part de l'atelier.
 - Licence MIT (`LICENSE`), choisie le 22/12/2026.
-- La doc publique est le site GitHub Pages du dépôt public, rendu depuis la racine de `main` (`_config.yml` exclut le code) : le README sert d'accueil, les liens et ancres de GitHub y marchent tels quels.
+- La doc publique est le site GitHub Pages du dépôt public, sur `dotfiles.datiche.fr` (fichier `CNAME`), rendu depuis la racine de `main` (`_config.yml` exclut le code) : le README sert d'accueil, les liens et ancres de GitHub y marchent tels quels.
 - Étape suivante : la livraison par Homebrew (formule dans le tap, `dotfiles update` qui suit les versions publiées).
 - Écarté : rendre l'atelier public (historique entier exposé) ; un miroir synchronisé commit par commit (même problème, et chaque commit à relire).
