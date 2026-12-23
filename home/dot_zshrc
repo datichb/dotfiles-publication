@@ -113,6 +113,10 @@ _dotfiles_load_plugins() {
     : ${FAST_WORK_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/fsh}
     [[ -d $FAST_WORK_DIR ]] || command mkdir -p $FAST_WORK_DIR
     source $REPLY
+    # Sa coloration propre à git (la « chroma ») vérifie les options d'après des listes écrites à la main et à des
+    # places fixes : `git push origin main --force-with-lease`, ou toute option plus récente que ces listes, sortait en
+    # rouge. Sans elle, git est coloré comme les autres commandes ; et plus de git lancé à chaque touche.
+    unset 'FAST_HIGHLIGHT[chroma-git]'
   elif [[ -r $share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
     source $share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
   fi

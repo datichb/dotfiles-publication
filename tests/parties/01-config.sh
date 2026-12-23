@@ -232,7 +232,7 @@ if zsh_or_skip "démarrage du shell (cache, plugins, bench)"; then
   # Comme Homebrew : share/<plugin>/ ne contient que des liens relatifs vers le Cellar (régression #291)
   for p in zsh-fast-syntax-highlighting zsh-autosuggestions; do mkdir -p "$T/hb/Cellar/$p/1.0/share/$p" "$T/hb/share/$p"; done
   printf '_zsh_autosuggest_start() { print ok > %s/as-demarre }\n' "$T" > "$T/hb/Cellar/zsh-autosuggestions/1.0/share/zsh-autosuggestions/zsh-autosuggestions.zsh"
-  printf 'if [[ $(uname -a) = (#i)*darwin* ]] { : }\nprint -r -- "$FAST_WORK_DIR ${0:h}" > %s/fsh-charge\n' "$T" > "$T/hb/Cellar/zsh-fast-syntax-highlighting/1.0/share/zsh-fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh"
+  printf 'if [[ $(uname -a) = (#i)*darwin* ]] { : }\nprint -r -- "$FAST_WORK_DIR ${0:h}" > %s/fsh-charge\ntypeset -gA FAST_HIGHLIGHT; FAST_HIGHLIGHT[chroma-git]=main-chroma.ch%%%%git; FAST_HIGHLIGHT[chroma-ssh]=-ssh.ch\n' "$T" > "$T/hb/Cellar/zsh-fast-syntax-highlighting/1.0/share/zsh-fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh"
   ln -s ../../Cellar/zsh-autosuggestions/1.0/share/zsh-autosuggestions/zsh-autosuggestions.zsh "$T/hb/share/zsh-autosuggestions/"
   ln -s ../../Cellar/zsh-fast-syntax-highlighting/1.0/share/zsh-fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh "$T/hb/share/zsh-fast-syntax-highlighting/"
   mkdir -p "$T/espion"
@@ -241,6 +241,8 @@ if zsh_or_skip "démarrage du shell (cache, plugins, bench)"; then
     'for i in 1 2; do PATH="$T/espion:$PATH" HOMEBREW_PREFIX="$T/hb" XDG_CACHE_HOME="$T/xp" zsh -ic exit </dev/null >/dev/null 2>&1; done; [ ! -e "$T/uname.log" ]' \
     'read -r w d < "$T/fsh-charge" && [ "$w" = "$T/xp/fsh" ] && [ -d "$w" ] && [ -r "$d/fast-syntax-highlighting.plugin.zsh.zwc" ] && case "$d" in "$T/xp/zsh/plugins/"*) true ;; *) false ;; esac' \
     '[ -s "$T/as-demarre" ] && [ "$(ls "$T/xp/zsh/plugins" | wc -l)" -eq 2 ] && [ -r "$T"/xp/zsh/plugins/*Cellar_zsh-autosuggestions_1.0*/zsh-autosuggestions.zsh.zwc ] && [ -z "$(find "$T/xp/zsh/plugins" -type l)" ]'
+  check "coloration : git n'a plus sa chroma (options valides en rouge, ex. --force-with-lease après la branche), les autres commandes gardent la leur (régression)" \
+    'o="$(HOMEBREW_PREFIX="$T/hb" XDG_CACHE_HOME="$T/xp" zsh -ic "_dotfiles_load_plugins; print -r -- \${+FAST_HIGHLIGHT[chroma-git]} \${+FAST_HIGHLIGHT[chroma-ssh]}" </dev/null 2>/dev/null | tail -1)"; [ "$o" = "0 1" ]'
   check "le cache de complétion reste neuf : un shell après 24 h ne refait pas tout à chaque ouverture (régression : compaudit à chaque terminal)" \
     'XDG_CACHE_HOME="$T/xc" zsh -ic exit >/dev/null 2>&1; touch -t 202001010000 "$T/xc/zsh/zcompdump"; XDG_CACHE_HOME="$T/xc" zsh -ic exit >/dev/null 2>&1; [ -n "$(find "$T/xc/zsh/zcompdump" -mtime -1)" ]'
   check "bench mesure jusqu'au premier prompt ; le motif des secrets est lu sans processus (#193)" \
