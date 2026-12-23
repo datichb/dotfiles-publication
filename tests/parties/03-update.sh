@@ -161,6 +161,42 @@ else
 fi
 cp "$T/cfg.avant-trust" "$cfg"; export DOTFILES_NO_FETCH=1; unset DOTFILES_DIFF_CMD
 
+journey "J'ai installé dotfiles par Homebrew : je mets à jour, je refuse, je reviens en arrière (ADR 0020)"
+# Une fausse installation Homebrew : opt/dotfiles relié à Cellar/dotfiles/<version>, copie du dépôt testé sans .git
+export MOCK_BREW_PREFIX="$T/brew"; bst="$HOME/.mock-brew"
+copie() { mkdir -p "$1" && (cd "$REPO" && tar --exclude=.git --exclude=node_modules --exclude=./tests -cf - .) | (cd "$1" && tar -xf -) && printf 'v%s\n' "$2" > "$1/VERSION"; }
+copie "$MOCK_BREW_PREFIX/Cellar/dotfiles/2026.12.30/libexec" 2026.12.30
+mkdir -p "$MOCK_BREW_PREFIX/opt"; ln -sfn ../Cellar/dotfiles/2026.12.30 "$MOCK_BREW_PREFIX/opt/dotfiles"; echo 2026.12.30 > "$bst/dotfiles-stable"
+bopt="$MOCK_BREW_PREFIX/opt/dotfiles/libexec"; cp "$cfg" "$T/cfg.avant-brew"
+python3 -c "import re,sys;p=sys.argv[1];s=open(p).read();open(p,'w').write(re.sub(r'(?m)^sourceDir = .*$', 'sourceDir = \"'+sys.argv[2]+'\"', s, count=1))" "$cfg" "$bopt"
+sdir() { awk -F'"' '/^sourceDir/ { print $2; exit }' "$cfg"; }
+out="$(dotfiles update -y 2>&1)"
+check "première mise à jour : la copie de Homebrew est appliquée, la version vient de VERSION ; ni git ni clés de confiance" \
+  'has "$out" "installé par Homebrew, pas encore appliqué"' '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' \
+  'has "$(dotfiles doctor 2>&1)" "v2026.12.30 (Homebrew)"' 'has "$(dotfiles trust 2>&1)" "vérifiée par son empreinte"' \
+  '[ "$(dotfiles update -y 2>&1 | grep -c "Déjà à jour (v2026.12.30)")" = 1 ]'
+copie "$bst/dotfiles-next" 2026.12.31; printf '\n## 31/12/2026\n- Une nouveauté de fin d année.\n' >> "$bst/dotfiles-next/NOUVEAUTES.md"; echo 2026.12.31 > "$bst/dotfiles-stable"
+check "status sait qu'une nouvelle version attend dans le tap" '[ "$(dotfiles status --json | jq ".updates.dotfiles.behind")" = 1 ]'
+out="$(printf 'n\n' | dotfiles update 2>&1)"
+check "nouvelle version : on me demande avant brew upgrade, et un non ne change rien" \
+  'has "$out" "Nouvelle version : v2026.12.30 → v2026.12.31"' 'has "$out" "Rien n.est changé"' '! grep -qx dotfiles "$bst/upgrades" 2>/dev/null' '[ -d "$bst/dotfiles-next" ]'
+out="$(printf 'o\nn\n' | DOTFILES_DIFF_CMD="echo ~/.zshrc modifié" dotfiles update 2>&1)"
+check "installée, mais l'aperçu refusé : ce Mac garde l'ancienne version en attendant, rien d'autre ne l'appliquera (régression du git reset)" \
+  'has "$out" "dotfiles v2026.12.31 installé par Homebrew"' 'has "$out" "· Une nouveauté de fin d année."' 'has "$out" "zshrc modifié"' \
+  'has "$out" "ce Mac garde v2026.12.30 en attendant"' '[ "$(sdir)" = "$HOME/.local/state/dotfiles/precedente" ]' \
+  '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' '[ "$(cat "$bopt/VERSION")" = v2026.12.31 ]'
+out="$(dotfiles update -y 2>&1)"
+check "update suivant : Homebrew reprend la main et la nouvelle version s'applique" \
+  'has "$out" "dotfiles v2026.12.31 installé par Homebrew, pas encore appliqué"' '[ "$(sdir)" = "$bopt" ]' '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.31 ]'
+out="$(dotfiles update --revenir -y 2>&1)"
+check "update --revenir : la version gardée est réappliquée, les mises à jour suspendues, et je sais ce que je perds" \
+  'has "$out" "v2026.12.31 → v2026.12.30"' 'has "$out" "· Une nouveauté de fin d année."' '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.30 ]' \
+  '[ "$(sdir)" = "$HOME/.local/state/dotfiles/precedente" ]' '[ -f "$HOME/.local/state/dotfiles/update-suspendu" ]' \
+  'has "$(dotfiles update --revenir -y 2>&1)" "déjà sur la version précédente"'
+out="$(dotfiles update -y 2>&1)"
+check "après un retour : le update suivant réapplique la version de Homebrew" '[ "$(cat "$HOME/.config/dotfiles/version")" = v2026.12.31 ]' '[ ! -f "$HOME/.local/state/dotfiles/update-suspendu" ]'
+cp "$T/cfg.avant-brew" "$cfg"; unset MOCK_BREW_PREFIX; rm -f "$bst/dotfiles-stable"; dotfiles update -y >/dev/null 2>&1 || true
+
 journey "Une version publiée : la formule Homebrew du tap pointe vers son archive, empreinte comprise (ADR 0020)"
 fdir="$T/formule"; mkdir -p "$fdir"; git -C "$REPO" archive --prefix=dotfiles-publication-x/ HEAD | gzip > "$fdir/a.tar.gz"
 fsum="$( (shasum -a 256 "$fdir/a.tar.gz" 2>/dev/null || sha256sum "$fdir/a.tar.gz") | cut -d" " -f1)"

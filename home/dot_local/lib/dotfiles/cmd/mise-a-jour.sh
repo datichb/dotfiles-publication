@@ -70,6 +70,9 @@ cmd_update() {
     shift
   done
   ensure_config
+  if repo_brew; then
+    if [ $revert = 1 ]; then update_revert_brew "$yes"; else update_brew "$yes"; fi; return
+  fi
   [ $revert = 0 ] || { update_revert "$yes"; return; }
   src="$(repo_dir)"
   [ -n "$src" ] && git -C "$src" rev-parse --git-dir >/dev/null 2>&1 || die "Dépôt dotfiles introuvable (sourceDir de $CHEZMOI_CONFIG : ${src:-absent})"
@@ -119,7 +122,24 @@ cmd_update() {
     ok "Dépôt à jour ($(repo_version)), pas encore appliqué sur ce Mac"
   fi
 
-  # Aperçu de ce qui va changer sur le Mac
+  update_preview_apply "$yes" update_refused_repo "$prev" "$oldprev" "$src"
+}
+
+# Refus de l'aperçu, mode dépôt : le dépôt revient où il était. Sinon la prochaine commande qui applique
+# (account add, regen…) installerait cette mise à jour sans l'avoir montrée.
+update_refused_repo() { # update_refused_repo PREV OLDPREV SRC
+  if [ -n "$1" ] && git -C "$3" reset --quiet --keep "$1"; then
+    if [ -n "$2" ]; then printf '%s\n' "$2" > "$UPDATE_PREV"; else rm -f "$UPDATE_PREV"; fi
+    info "  Rien n'est appliqué, le dépôt revient à $(repo_version). Plus tard : dotfiles update"
+  else
+    info "  Rien n'est appliqué. Plus tard : dotfiles update"
+  fi
+}
+
+# update_preview_apply YES SI_REFUS [ARGS…] — aperçu (chezmoi diff), question, application. Commun aux deux modes ;
+# SI_REFUS est appelée avec ARGS quand l'aperçu est refusé.
+update_preview_apply() {
+  local yes="$1" refus="$2"; shift 2
   local diff; diff="$(${DOTFILES_DIFF_CMD:-chezmoi diff --no-pager --color=false} 2>/dev/null)"
   if [ -n "$diff" ]; then
     section "Ce qui va changer sur ton Mac" "(chezmoi diff)"; info ""
@@ -128,17 +148,7 @@ cmd_update() {
       /^(diff |index |new file|deleted file|old mode|new mode)|^\+\+\+|^---/ { print d $0 z; next } /^\+/ { print g $0 z; next } /^-/ { print r $0 z; next } /^@@/ { print c $0 z; next } { print }' 
     [ "$(printf '%s\n' "$diff" | wc -l)" -gt 200 ] && info "  ${C_D}… (chezmoi diff pour tout voir)${C_Z}"
     info ""
-    if [ $yes = 0 ] && ! ask_yn "  Appliquer ?" o; then
-      # Le dépôt revient où il était : sinon la prochaine commande qui applique (account add, regen…)
-      # installerait cette mise à jour sans l'avoir montrée.
-      if [ -n "$prev" ] && git -C "$src" reset --quiet --keep "$prev"; then
-        if [ -n "$oldprev" ]; then printf '%s\n' "$oldprev" > "$UPDATE_PREV"; else rm -f "$UPDATE_PREV"; fi
-        info "  Rien n'est appliqué, le dépôt revient à $(repo_version). Plus tard : dotfiles update"
-      else
-        info "  Rien n'est appliqué. Plus tard : dotfiles update"
-      fi
-      return 0
-    fi
+    if [ "$yes" = 0 ] && ! ask_yn "  Appliquer ?" o; then "$refus" "$@"; return 0; fi
   fi
   if ! dotfiles_apply; then
     if [ -f "$UPDATE_PREV" ]; then die "chezmoi apply a échoué → revenir à la version précédente : dotfiles update --revenir"; fi
@@ -151,6 +161,82 @@ cmd_update() {
   status_compute >/dev/null 2>&1 || true; menubar_ping
 }
 
+# ── Mode Homebrew (ADR 0020) ─────────────────────────────────────────────────
+# La source est la copie de Homebrew (opt/dotfiles/libexec, lien stable d'une version à l'autre). Avant chaque
+# brew upgrade, la version en place est copiée dans UPDATE_KEEP. Une nouvelle version refusée à l'aperçu, ou
+# update --revenir, fait pointer sourceDir vers cette copie : plus rien n'applique de code non montré, comme le
+# git reset du mode dépôt. Le update suivant rend la main à Homebrew.
+UPDATE_KEEP="$DOTFILES_STATE_DIR/precedente"
+brew_source() { printf '%s/opt/dotfiles/libexec' "$(brew --prefix 2>/dev/null)"; }
+source_dir_set() { # source_dir_set CHEMIN — la première ligne sourceDir de la config chezmoi
+  local tmp; tmp="$(mktemp "${CHEZMOI_CONFIG}.XXXXXX")" || return 1
+  awk -v p="$1" 'BEGIN { q = "\"" } !done && /^[ \t]*sourceDir[ \t]*=/ { print "sourceDir = " q p q; done = 1; next } { print }' \
+    "$CHEZMOI_CONFIG" > "$tmp" && mv "$tmp" "$CHEZMOI_CONFIG" || { rm -f "$tmp"; return 1; }
+}
+
+update_brew() { # update_brew YES
+  local yes="$1" opt src cur latest news
+  need_brew
+  opt="$(brew_source)"
+  [ -f "$opt/VERSION" ] || die "dotfiles n'est plus installé par Homebrew ($opt) → brew install datichb/tap/dotfiles"
+  src="$(repo_dir)"
+  if [ "$src" != "$opt" ]; then   # version précédente en place (refus ou --revenir) : Homebrew reprend la main
+    source_dir_set "$opt" || die "Config chezmoi non modifiable ($CHEZMOI_CONFIG)"
+    src="$opt"
+  fi
+  cur="$(repo_version)"
+  printf '  %s%sMise à jour de dotfiles%s  %s(Homebrew, %s)%s\n\n' "$C_B" "$C_C" "$C_Z" "$C_D" "$cur" "$C_Z"
+  step "brew update"
+  HOMEBREW_NO_ENV_HINTS=1 brew update --quiet >/dev/null 2>&1 || warn "  brew update a échoué (réseau ?) : je compare avec la dernière version connue du tap"
+  latest="$(brew_latest)"
+  if [ -n "$latest" ] && [ "$latest" != "$cur" ]; then
+    info "  ${C_B}Nouvelle version : $cur → $latest${C_Z}  ${C_D}(https://github.com/datichb/dotfiles-publication/releases/tag/$latest)${C_Z}"
+    if [ "$yes" = 0 ] && ! ask_yn "  L'installer ?" o; then info "  Rien n'est changé. Plus tard : dotfiles update"; return 0; fi
+    rm -rf "$UPDATE_KEEP"; mkdir -p "$UPDATE_KEEP"
+    cp -R "$src/." "$UPDATE_KEEP/" || die "Copie de la version en place impossible ($UPDATE_KEEP) : rien n'est changé"
+    step "brew upgrade dotfiles"
+    HOMEBREW_NO_ENV_HINTS=1 brew upgrade dotfiles >/dev/null 2>&1 || die "brew upgrade dotfiles a échoué : rien n'est appliqué"
+    printf '%s\n' "$cur" > "$UPDATE_PREV"
+    ok "dotfiles $(repo_version) installé par Homebrew"
+    news="$(news_files "$UPDATE_KEEP/NOUVEAUTES.md" "$src/NOUVEAUTES.md")"
+    if [ -n "$news" ]; then info ""; info "  ${C_B}Ce qui change pour toi${C_Z}"; printf '%s\n' "$news" | news_print; info ""; fi
+  elif [ "$(dotfiles_version)" = "$cur" ]; then
+    rm -f "$UPDATE_SUSPENDED"
+    ok "Déjà à jour ($cur)"; status_mark_dotfiles_current; update_modules "$yes"; menubar_ping; return 0
+  else
+    ok "dotfiles $cur installé par Homebrew, pas encore appliqué sur ce Mac"
+  fi
+  update_preview_apply "$yes" update_refused_brew
+}
+
+update_refused_brew() {
+  if [ -f "$UPDATE_KEEP/VERSION" ]; then
+    source_dir_set "$UPDATE_KEEP" || die "Config chezmoi non modifiable ($CHEZMOI_CONFIG)"
+    info "  Rien n'est appliqué : ce Mac garde $(repo_version) en attendant. Plus tard : dotfiles update"
+  else
+    info "  Rien n'est appliqué. Plus tard : dotfiles update"
+  fi
+}
+
+update_revert_brew() { # update_revert_brew YES
+  local yes="$1" src cur prev news
+  [ -f "$UPDATE_KEEP/VERSION" ] || die "Aucune version précédente gardée (elle l'est à chaque dotfiles update qui en installe une nouvelle)"
+  src="$(repo_dir)"; cur="$(repo_version)"; prev="$(tr -d '[:space:]' < "$UPDATE_KEEP/VERSION")"
+  [ "$src" != "$UPDATE_KEEP" ] || die "Ce Mac est déjà sur la version précédente ($prev)"
+  printf '  %s%sRetour à la version précédente%s  %s%s → %s%s\n\n' "$C_B" "$C_C" "$C_Z" "$C_D" "$cur" "$prev" "$C_Z"
+  news="$(news_files "$UPDATE_KEEP/NOUVEAUTES.md" "$src/NOUVEAUTES.md")"
+  [ -z "$news" ] || { info "  Ce que tu perds en revenant :"; printf '%s\n' "$news" | news_print; }
+  info ""
+  if [ "$yes" = 0 ] && ! ask_yn "  Revenir à $prev et l'appliquer ?" o; then info "  Rien n'est changé."; return 0; fi
+  source_dir_set "$UPDATE_KEEP" || die "Config chezmoi non modifiable ($CHEZMOI_CONFIG)"
+  if ! dotfiles_apply; then source_dir_set "$src"; die "chezmoi apply a échoué sur la version précédente : rien n'est changé"; fi
+  mkdir -p "$DOTFILES_STATE_DIR"; printf '%s\n' "$cur" > "$UPDATE_SUSPENDED"; rm -f "$UPDATE_PREV"
+  ok "dotfiles $(repo_version) réappliqué (version précédente)"
+  shell_reload_mark
+  info "  ${C_D}Mises à jour suspendues : la version écartée sera reproposée au prochain dotfiles update.${C_Z}"
+  status_compute >/dev/null 2>&1 || true; menubar_ping
+}
+
 # Clés qui autorisent les mises à jour de dotfiles (figées sur ce Mac)
 cmd_trust() {
   local d n
@@ -160,6 +246,10 @@ cmd_trust() {
     show|"") ;;
     *) die "Usage : dotfiles trust [init [--force]]" ;;
   esac
+  if repo_brew; then
+    info "Installé par Homebrew : chaque version est vérifiée par son empreinte, écrite dans la formule du tap (ADR 0020). Les clés de confiance servent au mode dépôt (un clone git)."
+    return 0
+  fi
   d="$(trust_dir)"
   [ -d "$d" ] || { info "Aucune clé figée : elles le seront au prochain dotfiles update (ou dotfiles trust init)."; return 0; }
   n="$(grep -c 'ssh-' "$d/allowed_signers" 2>/dev/null)"

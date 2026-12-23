@@ -244,7 +244,8 @@ doctor_report() {
 _doctor_run() {
   section "Version"
   local dv rv; dv="$(dotfiles_version)"; rv="$(repo_version)"
-  if [ -n "$rv" ] && [ "$dv" != "$rv" ]; then warn "Installée : $dv, dépôt : $rv → dotfiles update"
+  if [ -n "$rv" ] && [ "$dv" != "$rv" ]; then warn "Installée : $dv, $(repo_brew && echo "copie de Homebrew" || echo dépôt) : $rv → dotfiles update"
+  elif repo_brew; then ok "$dv (Homebrew)"
   else ok "$dv"; fi
   if dotfiles_tampered; then
     warn "Commandes ou bibliothèque de dotfiles différentes du dépôt (modifiées à la main ou par un agent, ou dépôt pas encore appliqué) → chezmoi diff ~/.local/bin ~/.local/lib/dotfiles, puis chezmoi apply"

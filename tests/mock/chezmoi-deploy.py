@@ -32,9 +32,16 @@ for root, dirs, files in os.walk(src):
         out = os.path.join(home, *parts)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         if out.endswith(os.sep + os.path.join("dotfiles", "version.tmpl")):   # seul modèle du dépôt
-            if version is None:
-                version = subprocess.run(["git", "-C", src, "rev-parse", "--short", "HEAD"],
-                                         capture_output=True, text=True).stdout
+            if version is None:   # comme version.tmpl : le commit, ou VERSION d'une copie de Homebrew
+                if os.path.exists(os.path.join(src, ".git")) or os.path.exists(os.path.join(src, "..", ".git")):
+                    version = subprocess.run(["git", "-C", src, "rev-parse", "--short", "HEAD"],
+                                             capture_output=True, text=True).stdout
+                else:
+                    for v in (os.path.join(src, "VERSION"), os.path.join(src, "..", "VERSION")):
+                        if os.path.isfile(v):
+                            version = open(v).read().strip(); break
+                    else:
+                        version = ""
             with open(out[:-len(".tmpl")], "w") as fh:
                 fh.write(version)
             continue

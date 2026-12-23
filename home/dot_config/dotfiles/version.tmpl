@@ -1,1 +1,2 @@
-{{ output "git" "-C" .chezmoi.sourceDir "rev-parse" "--short" "HEAD" | trim }}
+{{/* Version déployée : le commit du dépôt, ou le numéro de VERSION d'une copie de Homebrew (ADR 0020). On regarde .git, pas git rev-parse : /opt/homebrew est un dépôt git. */ -}}
+{{ output "sh" "-c" "if [ -e \"$1/.git\" ] || [ -e \"$1/../.git\" ]; then git -C \"$1\" rev-parse --short HEAD; else cat \"$1/VERSION\" \"$1/../VERSION\" 2>/dev/null | head -n 1; fi" "sh" .chezmoi.sourceDir | trim }}

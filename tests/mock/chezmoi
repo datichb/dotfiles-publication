@@ -2,7 +2,12 @@
 [ -z "${MOCK_CALLS:-}" ] || echo "chezmoi ${1:-}" >> "$MOCK_CALLS"   # TIMING=1 : compte les appels
 # Faux chezmoi : déploie home/ dans $HOME et exécute le script run_onchange
 # avec un état JSON calculé par un vrai parseur TOML (python tomllib).
+# La source : le dépôt testé ; ou, en mode Homebrew (sourceDir sans .git, avec VERSION), cette copie et son
+# .chezmoiroot, comme le vrai. Un clone git en sourceDir (parcours de mise à jour) garde le dépôt testé : son code
+# commité serait plus ancien que celui qu'on teste.
 src="$REPO/home"
+_sd="$(awk -F'"' '/^[ \t]*sourceDir[ \t]*=/ { print $2; exit }' "$HOME/.config/chezmoi/chezmoi.toml" 2>/dev/null)"
+if [ -n "$_sd" ] && [ -f "$_sd/VERSION" ] && [ ! -e "$_sd/.git" ]; then src="$_sd"; [ -f "$_sd/.chezmoiroot" ] && src="$_sd/$(tr -d '[:space:]' < "$_sd/.chezmoiroot")"; fi
 deploy() { python3 "$(dirname "$0")/chezmoi-deploy.py" "$src" "$HOME"; }   # un seul processus, voir ce fichier
 case "$1" in
   apply)

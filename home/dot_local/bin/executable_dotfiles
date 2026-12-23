@@ -166,9 +166,13 @@ EOF
 # Version déployée (commit du dépôt au dernier chezmoi apply) et version du dépôt
 dotfiles_version() { cat "$DOTFILES_CONFIG_DIR/version" 2>/dev/null || printf 'inconnue'; }
 repo_dir() { awk -F'"' '/^[ \t]*sourceDir[ \t]*=/ { print $2; exit }' "$CHEZMOI_CONFIG" 2>/dev/null; }
+# Mode Homebrew (ADR 0020) : la source est une copie sans .git qui porte son numéro dans VERSION (celle de Homebrew,
+# ou la version précédente mise de côté par update). Sinon, mode dépôt : un clone git. On regarde .git, pas
+# git rev-parse : /opt/homebrew est lui-même un dépôt git, qui contient la copie de Homebrew.
+repo_brew() { local src; src="$(repo_dir)"; [ -n "$src" ] && [ -f "$src/VERSION" ] && [ ! -e "$src/.git" ]; }
 repo_version() {
-  local src; src="$(repo_dir)"
-  [ -n "$src" ] && git -C "$src" rev-parse --short HEAD 2>/dev/null
+  local src; src="$(repo_dir)"; [ -n "$src" ] || return 0
+  if repo_brew; then tr -d '[:space:]' < "$src/VERSION"; else git -C "$src" rev-parse --short HEAD 2>/dev/null; fi
 }
 DOTFILES_BRANCH="${DOTFILES_BRANCH:-main}"
 # repo_fetch — récupère la branche distante (sans rien demander : jeton lu dans le
@@ -178,6 +182,7 @@ DOTFILES_BRANCH="${DOTFILES_BRANCH:-main}"
 background_run() { [ "${DOTFILES_BACKGROUND:-0}" = 1 ] || [ "${XPC_SERVICE_NAME:-}" = io.dotfiles.status ]; }
 repo_fetch() {
   local src; src="$(repo_dir)"; [ -n "$src" ] || return 1
+  repo_brew && return 1                           # Homebrew : pas de dépôt à récupérer, brew_latest sait ce qui existe
   [ "${DOTFILES_NO_FETCH:-0}" = 1 ] && return 1   # tests : pas de réseau
   [ "${DOTFILES_FETCHED:-0}" = 1 ] && return 0    # déjà récupéré par cette commande (variable locale, non exportée)
   background_run && return 1                      # git lirait le jeton dans le trousseau : le dernier fetch fait foi
@@ -187,13 +192,25 @@ repo_fetch() {
 # repo_behind — nombre de nouveautés sur origin/main (vide si inconnu)
 repo_behind() {
   local src; src="$(repo_dir)"; [ -n "$src" ] || return 0
+  if repo_brew; then local l; l="$(brew_latest)"; [ -z "$l" ] || [ "$l" = "$(repo_version)" ] && echo 0 || echo 1; return 0; fi
   git -C "$src" rev-list --count "HEAD..origin/$DOTFILES_BRANCH" 2>/dev/null
+}
+
+# brew_latest — la version que propose le tap (vAAAA.MM.JJ), lue dans la copie locale du tap : sans réseau, à jour
+# du dernier brew update (que Homebrew fait aussi de lui-même). Vide si inconnue.
+brew_latest() {
+  command -v brew >/dev/null 2>&1 || return 0
+  local v; v="$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --json=v2 dotfiles 2>/dev/null | jq -r '.formulae[0].versions.stable // empty' 2>/dev/null)"
+  [ -z "$v" ] || printf 'v%s' "$v"
 }
 
 # Nouveautés écrites pour toi (NOUVEAUTES.md, #222) ajoutées entre deux versions : lignes « ## date » et « - … »
 news_between() { # news_between DE VERS
   local src; src="$(repo_dir)"; [ -n "$src" ] || return 0
   git -C "$src" diff --no-color --unified=0 "$1" "$2" -- NOUVEAUTES.md 2>/dev/null | sed -nE 's/^\+((## |- ).+)$/\1/p'
+}
+news_files() { # news_files ANCIEN NOUVEAU — même chose entre deux fichiers NOUVEAUTES.md (mode Homebrew)
+  diff "$1" "$2" 2>/dev/null | sed -nE 's/^> ((## |- ).+)$/\1/p'
 }
 news_print() { # news_print < sortie de news_between
   awk -v b="$C_B" -v d="$C_D" -v z="$C_Z" '/^## / { print "    " d substr($0, 4) z; next } { print "      · " substr($0, 3) }'

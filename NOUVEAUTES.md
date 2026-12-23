@@ -4,10 +4,13 @@ Ce qui change pour toi, version par version, la plus récente en haut. `dotfiles
 
 Pour contribuer : une ligne par changement que tu verrais (commande, message, comportement), écrite pour l'utilisateur, sous la date du jour (`## jj/mm/aaaa`, créée si besoin). Rien pour une correction interne ou un test.
 
+## 23/12/2026
+- dotfiles s'installe par Homebrew : `brew install datichb/tap/dotfiles`, puis l'`install.sh` qu'il indique. Ensuite, `dotfiles update` passe par `brew upgrade` (chaque version est vérifiée par son empreinte), montre ce qui change, et `dotfiles update --revenir` remet la version d'avant.
+
 ## 22/12/2026
 - `dotfiles token renew <compte> --expires AAAA-MM-JJ` marche aussi pour GitHub : la page d'un jeton fine-grained arrive avec cette durée (366 jours au plus) ; pour un jeton classique, la commande te dit quelle date choisir sur la page. Avant, la date était ignorée.
 - `dotfiles doctor` ne dit plus « réponse inattendue (500) » : un serveur en erreur ou une redirection vers une page de connexion (réseau privé, VPN) est nommé tel quel, et le jeton n'est pas mis en cause. « Ancien compte agent pour : … » devient « … : encore un compte agent séparé (ancien format) ».
-- dotfiles est public : le code sur [datichb/dotfiles-publication](https://github.com/datichb/dotfiles-publication), la doc sur <https://dotfiles.datiche.fr/>, sous licence MIT. Un collègue l'installe sans jeton (voir « Récupérer le dépôt » du README).
+- dotfiles est public : le code sur [datichb/dotfiles-publication](https://github.com/datichb/dotfiles-publication), la doc sur <https://dotfiles.datiche.fr/>, sous licence MIT. Un collègue l'installe sans jeton (voir « Récupérer dotfiles » du README).
 - Hooks husky (`dotfiles hooks activer`) : gitleaks tourne aussi quand `XDG_CONFIG_HOME` est réglé ailleurs que `~/.config`. Le relais est lié là où husky le cherche ; avant, il était ignoré sans rien dire.
 - Cockpit plus rapide quand plusieurs propositions attendent : la liste « À relire » n'est plus recalculée à chaque écran tant que rien n'a bougé.
 
