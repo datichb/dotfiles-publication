@@ -6,6 +6,9 @@ Premier réflexe : `dotfiles doctor`, qui vérifie l'installation et teste chaqu
 
 | Symptôme | Cause et solution |
 |---|---|
+| `brew install datichb/tap/dotfiles` : « No available formula » | Le tap n'est pas encore à jour : `brew update`, puis relance. La formule arrive avec la première version publiée qui la contient |
+| `install.sh` (Homebrew) : « La config pointe vers …, pas vers ce dossier » | Une installation précédente par clone : ta config chezmoi pointe vers ce clone. Garde-le (et mets à jour par git), ou remplace `sourceDir` dans `~/.config/chezmoi/chezmoi.toml` par `/opt/homebrew/opt/dotfiles/libexec`, puis relance |
+| `dotfiles update` (Homebrew) : « dotfiles n'est plus installé par Homebrew » | La formule a été désinstallée : `brew install datichb/tap/dotfiles`, puis `dotfiles update` |
 | `dotfiles: command not found` | Terminal ouvert avant l'installation : `exec zsh` |
 | git demande un identifiant, ou `HTTP Basic: Access denied` | Jeton absent, incorrect ou révoqué. `dotfiles doctor` le dit ; puis `secret set <compte>` |
 | `chezmoi apply a échoué` (après `app add`, `update`…) | Un fichier géré par chezmoi a été modifié hors de lui ; la liste est affichée. `chezmoi diff <fichier>` montre la différence, `chezmoi apply --force <fichier>` reprend la version du dépôt |

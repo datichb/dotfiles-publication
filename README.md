@@ -32,9 +32,15 @@ Rien de personnel n'est versionné : tes comptes, ta config Claude Code et tes j
 
 > Les jetons GitLab « fine-grained » sont en bêta. Avec eux, git peut échouer (403) : préfère un jeton classique.
 
-### 2. Récupérer le dépôt
+### 2. Récupérer dotfiles
 
-Le nom du dossier indique à git quel compte utiliser : un dépôt cloné dans `~/workspace/github-perso/` utilise ton compte GitHub perso. Range donc ce dépôt **dans le dossier d'un de tes comptes**, et ne le déplace plus après l'installation.
+**Par Homebrew (le plus simple)** : chaque version est vérifiée par son empreinte, et `dotfiles update` passe ensuite par `brew upgrade`.
+
+```bash
+brew install datichb/tap/dotfiles
+```
+
+**Ou en clonant le dépôt**, si tu veux modifier dotfiles ou y contribuer. Le nom du dossier indique à git quel compte utiliser : un dépôt cloné dans `~/workspace/github-perso/` utilise ton compte GitHub perso. Range donc ce dépôt **dans le dossier d'un de tes comptes**, et ne le déplace plus après l'installation.
 
 ```bash
 mkdir -p ~/workspace/<nom-du-compte>          # ex. ~/workspace/github-perso
@@ -43,16 +49,15 @@ git clone https://github.com/datichb/dotfiles-publication dotfiles   # public : 
 cd dotfiles
 ```
 
-> Depuis une copie privée de ce dépôt (celle de ton équipe, par exemple), git demande un identifiant : colle ton jeton comme mot de passe.
-
-Pendant l'installation, donne à ce compte **exactement le même nom** que le dossier (le script propose `gitlab-<login>` ou `github-<login>`).
+> Depuis une copie privée de ce dépôt (celle de ton équipe, par exemple), git demande un identifiant : colle ton jeton comme mot de passe. Pendant l'installation, donne au compte de ce dossier **exactement le même nom** que le dossier (le script propose `gitlab-<login>` ou `github-<login>`).
 
 ### 3. Installer
 
 > ⚠️ **Le jeton se colle à l'invite masquée, jamais dans la commande** : sinon, il finit dans l'historique du terminal.
 
 ```bash
-./install.sh
+"$(brew --prefix)/opt/dotfiles/libexec/install.sh"   # installé par Homebrew
+./install.sh                                         # depuis ton clone
 ```
 
 Le script installe le socle d'outils (`home/dot_config/dotfiles/Brewfile.socle`), sauvegarde tes anciens fichiers de config dans `~/.dotfiles-backup/`, déploie les nouveaux, puis te pose des questions :
@@ -288,7 +293,7 @@ dotfiles update
 
 Le dépôt est mis à jour (`git pull`), dotfiles montre les nouveautés ([toutes les nouveautés](NOUVEAUTES.md)) et ce qui va changer sur ton Mac, puis applique après ton accord. Seuls les commits signés ou fusionnés par une pull request sont acceptés ([Sécurité](docs/securite.md#signature-des-commits-à-la-mise-à-jour)). Si quelque chose casse : `dotfiles update --revenir` réapplique la version d'avant. `dotfiles status` et la barre des menus te signalent quand une nouvelle version est disponible (pratique avec plusieurs Macs). Rouvre ensuite le Terminal. Un souci ? Voir [Dépannage](docs/depannage.md).
 
-> **Installé depuis le dépôt public** : pour l'instant, `dotfiles update` refuse les nouvelles versions, signées par la clé du mainteneur et non par une clé de ton Mac. Lis ce qui change (les [nouveautés](NOUVEAUTES.md), ou `git log -p HEAD..origin/main` dans le dossier de dotfiles après un `git fetch`), puis `dotfiles update --no-verify`. La livraison par Homebrew, prochaine étape, vérifiera les versions pour toi.
+> **Installé en clonant le dépôt public** : `dotfiles update` refuse les nouvelles versions, signées par la clé du mainteneur et non par une clé de ton Mac. Installe plutôt par Homebrew ; sinon, lis ce qui change (les [nouveautés](NOUVEAUTES.md), ou `git log -p HEAD..origin/main` dans le dossier de dotfiles après un `git fetch`), puis `dotfiles update --no-verify`.
 
 ### Réinstaller ton Mac
 

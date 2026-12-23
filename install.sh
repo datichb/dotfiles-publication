@@ -16,6 +16,13 @@ case "${1:-}" in
 esac
 [ "$(uname -s)" = Darwin ] || die "Ce script est prévu pour macOS."
 command -v brew >/dev/null 2>&1 || die "Homebrew est requis : https://brew.sh"
+# Installé par Homebrew (ADR 0020) : la config pointe vers le lien stable opt/dotfiles/libexec, pas vers le dossier
+# de cette version (Cellar/dotfiles/<version>/libexec), qu'un brew upgrade remplace.
+SRC="$REPO"
+case "$REPO" in
+  */Cellar/dotfiles/*/libexec) SRC="$(brew --prefix)/opt/dotfiles/libexec"
+    [ -f "$SRC/VERSION" ] || die "Copie de Homebrew introuvable ($SRC) : brew reinstall datichb/tap/dotfiles" ;;
+esac
 
 info "1/6 · Outils du socle"
 brew bundle --file "$REPO/home/dot_config/dotfiles/Brewfile.socle" || die "brew bundle a échoué"
@@ -30,11 +37,11 @@ info "2/6 · Config chezmoi"
 if [ -f "$CHEZMOI_CONFIG" ]; then
   ok "Config existante conservée : $CHEZMOI_CONFIG"
   cur="$(awk -F'"' '/^[ \t]*sourceDir[ \t]*=/ { print $2; exit }' "$CHEZMOI_CONFIG")"
-  [ -z "$cur" ] || [ "$cur" = "$REPO" ] || \
-    die "La config pointe vers $cur, pas vers ce dossier ($REPO). Corrige « sourceDir » dans $CHEZMOI_CONFIG ou lance install.sh depuis $cur."
+  [ -z "$cur" ] || [ "$cur" = "$SRC" ] || \
+    die "La config pointe vers $cur, pas vers ce dossier ($SRC). Corrige « sourceDir » dans $CHEZMOI_CONFIG ou lance install.sh depuis $cur."
 elif [ -n "$FROM" ]; then
   mkdir -p "$(dirname "$CHEZMOI_CONFIG")"
-  { printf 'sourceDir = "%s"\n\n' "$REPO"; data_section "$FROM"; } > "$CHEZMOI_CONFIG"
+  { printf 'sourceDir = "%s"\n\n' "$SRC"; data_section "$FROM"; } > "$CHEZMOI_CONFIG"
   ok "Config reprise de l'export : $FROM"
 else
   # shellcheck disable=SC2088  # tilde écrit tel quel dans la config, développé à l'usage (expand_tilde)
@@ -42,7 +49,7 @@ else
   # shellcheck disable=SC2154  # root est rempli par ask
   valid_text "$root" || die "Chemin invalide"
   mkdir -p "$(dirname "$CHEZMOI_CONFIG")"
-  printf 'sourceDir = "%s"\n\n[data]\nworkspace_root = "%s"\n' "$REPO" "$root" > "$CHEZMOI_CONFIG"
+  printf 'sourceDir = "%s"\n\n[data]\nworkspace_root = "%s"\n' "$SRC" "$root" > "$CHEZMOI_CONFIG"
   ok "Config créée : $CHEZMOI_CONFIG"
 fi
 

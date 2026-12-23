@@ -279,7 +279,8 @@ cockpit_enabled() { [ "$(data_get cockpit)" = true ]; }
 # Les sources : DOTFILES_COCKPIT_SRC les déplace (tests) ; sinon cockpit/ui du dépôt
 cockpit_src() { printf '%s' "${DOTFILES_COCKPIT_SRC:-$(repo_dir)/cockpit/ui}"; }
 # Empreinte des sources (arbre git de cockpit/ui) : dit si l'interface compilée est périmée
-cockpit_src_stamp() { git -C "$(repo_dir)" rev-parse --verify -q "HEAD:cockpit/ui" 2>/dev/null; }
+# Empreinte du code du cockpit : l'arbre git de cockpit/ui, ou le numéro de version d'une copie de Homebrew
+cockpit_src_stamp() { if repo_brew; then repo_version; else git -C "$(repo_dir)" rev-parse --verify -q "HEAD:cockpit/ui" 2>/dev/null; fi; }
 
 # Interface compilée absente ou plus à jour avec les sources du dépôt (ni l'un ni l'autre sans empreinte git)
 cockpit_stale() {

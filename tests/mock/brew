@@ -63,6 +63,21 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# dotfiles installé par Homebrew (ADR 0020) : $st/dotfiles-stable = la version du tap (sans v) ; $st/dotfiles-next =
+# la copie que brew upgrade installe (Cellar/dotfiles/<version>/libexec, opt/dotfiles relié à elle)
+prefix="${MOCK_BREW_PREFIX:-/opt/homebrew}"
+if [ "${args[0]:-}" = dotfiles ]; then
+  case "$cmd" in
+    info) [ -f "$st/dotfiles-stable" ] || exit 1
+          printf '{"formulae":[{"versions":{"stable":"%s"}}]}\n' "$(cat "$st/dotfiles-stable")"; exit 0 ;;
+    upgrade) printf '%s\n' dotfiles >> "$st/upgrades"
+             [ -d "$st/dotfiles-next" ] || exit 0
+             v="$(tr -d '[:space:]v' < "$st/dotfiles-next/VERSION")"
+             mkdir -p "$prefix/Cellar/dotfiles/$v" && mv "$st/dotfiles-next" "$prefix/Cellar/dotfiles/$v/libexec" || exit 1
+             mkdir -p "$prefix/opt" && ln -sfn "../Cellar/dotfiles/$v" "$prefix/opt/dotfiles"; exit 0 ;;
+  esac
+fi
+
 case "$cmd" in
   info)
     if [ $cask = 1 ]; then registry_cask "${args[0]}"; else registry_formula "${args[0]}"; fi ;;
@@ -104,7 +119,7 @@ case "$cmd" in
     done ;;
   upgrade) printf '%s\n' "${args[@]}" >> "$st/upgrades" ;;
   tab) for n in "${args[@]}"; do [ -f "$st/formula/$(key "$n")" ] && echo request > "$st/formula/$(key "$n")"; done ;;
-  --prefix) echo /opt/homebrew ;;
+  --prefix) echo "$prefix" ;;
   update) : ;;
   outdated) [ -f "$st/outdated" ] && cat "$st/outdated"; exit 0 ;;
   cleanup)  [ $dry = 0 ] && { rm -f "$st/cleanup"; exit 0; }
