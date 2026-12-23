@@ -161,6 +161,21 @@ else
 fi
 cp "$T/cfg.avant-trust" "$cfg"; export DOTFILES_NO_FETCH=1; unset DOTFILES_DIFF_CMD
 
+journey "Une version publiée : la formule Homebrew du tap pointe vers son archive, empreinte comprise (ADR 0020)"
+fdir="$T/formule"; mkdir -p "$fdir"; git -C "$REPO" archive --prefix=dotfiles-publication-x/ HEAD | gzip > "$fdir/a.tar.gz"
+fsum="$( (shasum -a 256 "$fdir/a.tar.gz" 2>/dev/null || sha256sum "$fdir/a.tar.gz") | cut -d" " -f1)"
+r1="$(bash "$REPO/.github/scripts/formule-tap.sh" v2026.12.30 exemple/dotfiles-publication "$fdir/tap" "$fdir/a.tar.gz")"
+r2="$(bash "$REPO/.github/scripts/formule-tap.sh" v2026.12.30 exemple/dotfiles-publication "$fdir/tap" "$fdir/a.tar.gz")"
+fr="$(cat "$fdir/tap/Formula/dotfiles.rb")"
+check "Formula/dotfiles.rb : archive de l'étiquette, son empreinte, chezmoi et git ; réécrite seulement si elle change" \
+  '[ "$r1" = changée ] && [ "$r2" = inchangée ]' \
+  'has "$fr" "url \"https://github.com/exemple/dotfiles-publication/archive/refs/tags/v2026.12.30.tar.gz\""' \
+  'has "$fr" "sha256 \"$fsum\""' 'has "$fr" "homepage \"https://$(cat "$REPO/CNAME")/\""' 'has "$fr" "depends_on \"chezmoi\""' 'has "$fr" "#{opt_libexec}/install.sh"' \
+  '! command -v ruby >/dev/null || ruby -c "$fdir/tap/Formula/dotfiles.rb" >/dev/null'
+check "une version mal formée est refusée, la formule ne change pas" \
+  '! bash "$REPO/.github/scripts/formule-tap.sh" 2026-12-31 exemple/dotfiles-publication "$fdir/tap" "$fdir/a.tar.gz" 2>/dev/null' \
+  '[ "$(cat "$fdir/tap/Formula/dotfiles.rb")" = "$fr" ]'
+
 # L'outil de publication reste dans l'atelier (ADR 0019) : le dépôt public n'a pas publication/, ce parcours n'y a
 # pas d'objet. Ce n'est pas un saut faute d'outil sur la machine : rien n'est annoncé.
 if [ -f "$REPO/publication/publier.sh" ]; then

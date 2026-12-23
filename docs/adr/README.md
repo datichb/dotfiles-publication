@@ -25,6 +25,7 @@ Une ADR explique un choix de structure : le contexte, ce qui a été décidé, e
 | [0017](0017-hooks-des-projets.md) | Les hooks des projets (husky) à côté de ceux de dotfiles | accepté |
 | [0018](0018-modele-local.md) | Un serveur de modèles local, compte LiteLLM à une adresse locale | accepté |
 | [0019](0019-publication.md) | Un dépôt de publication public, un instantané par version | accepté |
+| [0020](0020-livraison-homebrew.md) | Livrer dotfiles par Homebrew | accepté |
 
 Les numéros cités (`#123`) renvoient au suivi de l'atelier, privé : ils datent chaque décision, sans être nécessaires pour la comprendre.
 

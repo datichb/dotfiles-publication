@@ -36,7 +36,7 @@ Une autre étiquette posée sur une PR ne relance rien ; un nouveau push annule 
 
 ## Publier une version
 
-Le dépôt public [`datichb/dotfiles-publication`](https://github.com/datichb/dotfiles-publication) reçoit un instantané par version ([ADR 0019](adr/0019-publication.md)) : l'état de `origin/main`, sans `docs/recherche/` ni `publication/`, en un seul commit, numéro `vAAAA.MM.JJ` dans `VERSION`. Quand la CI est verte sur ce commit, `.github/workflows/version.yml` crée l'étiquette et la release (notes : la dernière rubrique de `NOUVEAUTES.md`) : une version publiée est toujours une version testée, et il n'y a rien à cliquer.
+Le dépôt public [`datichb/dotfiles-publication`](https://github.com/datichb/dotfiles-publication) reçoit un instantané par version ([ADR 0019](adr/0019-publication.md)) : l'état de `origin/main`, sans `docs/recherche/` ni `publication/`, en un seul commit, numéro `vAAAA.MM.JJ` dans `VERSION`. Quand la CI est verte sur ce commit, `.github/workflows/version.yml` crée l'étiquette et la release (notes : la dernière rubrique de `NOUVEAUTES.md`) : une version publiée est toujours une version testée, et il n'y a rien à cliquer. Le même workflow écrit ensuite la formule Homebrew de cette version dans le tap ([ADR 0020](adr/0020-livraison-homebrew.md), `.github/scripts/formule-tap.sh`), avec le secret `TAP_TOKEN` du dépôt public : un jeton fine-grained limité à `homebrew-tap`, droit Contents en écriture. Sans ce secret, rien ne part vers le tap.
 
 ```bash
 git clone https://github.com/datichb/dotfiles-publication ~/workspace/github-perso/dotfiles-publication   # une fois
@@ -44,7 +44,7 @@ publication/publier.sh --essai ~/workspace/github-perso/dotfiles-publication   #
 publication/publier.sh ~/workspace/github-perso/dotfiles-publication           # publie
 ```
 
-La doc en ligne (<https://datichb.github.io/dotfiles-publication/>) est le site GitHub Pages du dépôt public : le README, `NOUVEAUTES.md` et `docs/`, rendus depuis la racine de `main` (`_config.yml` exclut le code). Il se reconstruit à chaque publication ; à activer une fois dans Settings → Pages (Deploy from a branch, `main`, `/ (root)`).
+La doc en ligne (<https://dotfiles.datiche.fr/>) est le site GitHub Pages du dépôt public : le README, `NOUVEAUTES.md` et `docs/`, rendus depuis la racine de `main` (`_config.yml` exclut le code), sur le domaine du fichier `CNAME` (chez OVH : un CNAME de `dotfiles` vers `datichb.github.io`). Il se reconstruit à chaque publication ; à activer une fois dans Settings → Pages (Deploy from a branch, `main`, `/ (root)`).
 
 Rien de personnel ni d'interne ne part : ni nom, ni machine, ni service de ton installation ou de ton travail. Dans la doc, le code et les tests, les exemples restent génériques (`*.example`, Alice, Camille). `publication/publier.sh` refuse de publier un instantané qui contient un des motifs de `publication/interdits` (liste qui reste dans l'atelier : complète-la au besoin).
 
@@ -95,7 +95,7 @@ check "app remove désinstalle et ne retire que les dépendances devenues orphel
 | `home/.chezmoiscripts/` | Script relancé quand ta config change |
 | `install.sh`, `home/dot_config/dotfiles/Brewfile.socle` | Installation, socle d'outils |
 | `home/dot_local/bin/executable_dotfiles` | Point d'entrée : aide, aiguillage des commandes. Les commandes sont dans `home/dot_local/lib/dotfiles/cmd/`, un fichier par sujet (comptes, outils IA, réglages, paquets, état, export, menu, modules, mise à jour, hooks des projets, divers), tous chargés au démarrage |
-| `.github/workflows/` | `ci.yml` et `ci-macos.yml` : la CI des deux dépôts (voir [CI](#ci)) ; `version.yml` : la release du dépôt public |
+| `.github/workflows/` | `ci.yml` et `ci-macos.yml` : la CI des deux dépôts (voir [CI](#ci)) ; `version.yml` : la release du dépôt public et la formule du tap ; `scripts/formule-tap.sh` : cette formule |
 | `publication/` | `publier.sh` : une version vers le dépôt public (voir [Publier une version](#publier-une-version)) |
 | `tests/` | `run.sh` (orchestration, fonctions communes), `shellcheck.sh`, `parties/` (un fichier par partie), `mock/` (faux trousseau, chezmoi, curl, brew, npm, age…), `ui/` (parcours navigateur) |
 | `docs/` | Documentation : `commandes.md` (référence), guides par sujet (`outils-ia.md`, `brain.md`, `cockpit.md`), `securite.md`, `incident.md`, `depannage.md`, `personnaliser.md`, `quitter.md`, `contribuer.md` |
